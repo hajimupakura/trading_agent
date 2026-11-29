@@ -432,6 +432,9 @@ async function runOneResearchRequest(hardStop: number, lightOnly: boolean): Prom
     else if (request.kind === "news-history") result = await fetchNewsHistory(params, deadline);
     else if (request.kind === "sec-filings") result = await (await import("./sec-edgar")).fetchSecFilings(params, deadline);
     else if (request.kind === "sec-facts") result = await (await import("./sec-edgar")).fetchSecFacts(params, deadline);
+    // Robinhood MARKET DATA only (index/option quotes and bars): an allowlist inside the
+    // handler refuses every account, position and order tool.
+    else if (request.kind === "rh-market-data") result = await (await import("./rh-market-data")).fetchRobinhoodMarketData(params, deadline);
     else if (request.kind === "pullback-scan") result = await runPullbackScan(params, deadline);
     else if (request.kind === "ml-corpus") result = await fetchMlCorpusDay(params, deadline);
     else if (request.kind === "ml-swing") result = await fetchSwingCorpusDay(params, deadline);
