@@ -2,6 +2,7 @@ import "server-only";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createAlert } from "@/lib/alerts/server";
 import { getFuturesGlimpse } from "./futures";
+import { getMarketCalendar } from "@/lib/market/calendar-server";
 
 // OVERNIGHT SPX WATCH (2026-11-19, user call: "SPX starts trading at 8:15 PM —
 // we want to take advantage of that"). SPX options trade Cboe GTH on Robinhood
@@ -27,7 +28,13 @@ const etParts = () => {
 };
 const etDateOf = (ms: number) => new Intl.DateTimeFormat("en-CA", { timeZone: ET }).format(new Date(ms));
 // A "night" is keyed by the morning it leads into, so alerts spanning midnight dedupe together.
-const nightKey = (minutes: number) => etDateOf(minutes >= 1215 ? Date.now() + 86_400_000 : Date.now());
+// The night begins when futures reopen at 18:00, not at the 20:15 GTH open.
+const FUTURES_OPEN_MIN = 18 * 60;
+const GTH_OPEN_MIN = 20 * 60 + 15;
+// The feed runs about 10 minutes behind; ES trades continuously while it is open, so a
+// newest quote older than this means the feed is frozen or the exchange is shut.
+const STALE_QUOTE_MIN = 30;
+const nightKey = (minutes: number) => etDateOf(minutes >= FUTURES_OPEN_MIN ? Date.now() + 86_400_000 : Date.now());
 
 async function alertOnce(admin: ReturnType<typeof createAdminClient>, userId: string, eventKey: string, severity: "info" | "warning", title: string, body: string): Promise<boolean> {
   const { data: seen } = await admin.from("alerts").select("id").eq("event_key", eventKey).limit(1).maybeSingle();
@@ -36,29 +43,54 @@ async function alertOnce(admin: ReturnType<typeof createAdminClient>, userId: st
   return true;
 }
 
-export async function runOvernightWatch(): Promise<{ active: boolean; fired: string[] }> {
+// `errors` feeds the ops heartbeat: null = no sample was due this tick, [] = the sample
+// was read and saved, [..] = the watch is blind (no quote, or the sample did not save).
+// Three failed samples in a row (about 15 minutes) page the owner (2026-11-29: every ES
+// sample had been rejected by the table since the watch was built, and nobody knew).
+export async function runOvernightWatch(): Promise<{ active: boolean; fired: string[]; errors: string[] | null }> {
   const { weekday, minutes } = etParts();
-  // GTH window: Sun 20:15 through Fri 9:25 ET; the watch also covers the 18:00-20:15
-  // futures-only stretch so the 8:15 open read has context. Off Sat entirely.
-  const eveningActive = minutes >= 1215 && !["Fri", "Sat"].includes(weekday);
+  // Futures reopen 18:00 ET Sun-Thu; SPX options (Cboe GTH) open 20:15. From 18:00 to
+  // 20:15 the watch only SAMPLES ES, so the 8:15 open read and the ignition check have
+  // context; alerts start at 20:15 because nothing is tradeable before then. Runs through
+  // 9:25 ET the next morning. Off Friday evening and Saturday entirely.
+  const eveningActive = minutes >= FUTURES_OPEN_MIN && !["Fri", "Sat"].includes(weekday);
   const morningActive = minutes < 565 && !["Sat", "Sun"].includes(weekday);
-  if (!eveningActive && !morningActive) return { active: false, fired: [] };
-  if (minutes % 5 !== 1) return { active: true, fired: [] }; // sample cadence, offset from heavy jobs
+  if (!eveningActive && !morningActive) return { active: false, fired: [], errors: null };
+  if (minutes % 5 !== 1) return { active: true, fired: [], errors: null }; // sample cadence, offset from heavy jobs
   const admin = createAdminClient();
-  const { data: owner } = await admin.from("profiles").select("id").limit(1).maybeSingle();
-  if (!owner) return { active: true, fired: [] };
+  const { data: owner, error: ownerError } = await admin.from("profiles").select("id").limit(1).maybeSingle();
+  if (ownerError) return { active: true, fired: [], errors: [`owner lookup failed: ${ownerError.message}`] };
+  if (!owner) return { active: true, fired: [], errors: null };
   const userId = String(owner.id);
   const fired: string[] = [];
 
-  const glimpse = await getFuturesGlimpse();
+  let glimpse: Awaited<ReturnType<typeof getFuturesGlimpse>>;
+  try { glimpse = await getFuturesGlimpse(); }
+  catch (error) { return { active: true, fired, errors: [`no futures quote: ${error instanceof Error ? error.message : String(error)}`] }; }
   const es = glimpse.rows.find(row => row.product === "ES");
-  if (!es || !(es.price > 0)) return { active: true, fired };
+  if (!es || !(es.price > 0)) return { active: true, fired, errors: ["no ES quote in the futures snapshot"] };
   const gapPct = es.changePct; // vs prior settle ~= implied SPX gap
   const night = nightKey(minutes);
 
-  // Persist the sample for range queries and the ignition lookback.
-  const barTime = new Date(Math.floor(Date.now() / 60_000) * 60_000).toISOString();
-  await admin.from("index_bar_samples").upsert({ symbol: "ES", bar_time: barTime, price: es.price, source: es.source }, { onConflict: "symbol,bar_time" });
+  // A frozen quote is not a sample (Codex 11/29: it was stamped with the polling time, so a
+  // dead feed looked healthy and its recovery could raise a false "30 minute" ignition).
+  // Stale is EXPECTED in two cases, which report "did not run" instead of a failure: the
+  // first minutes after the 18:00 reopen (the delayed feed still shows the prior session)
+  // and a night leading into an exchange holiday.
+  const quoteAt = Number.isFinite(es.asOf) && es.asOf > 0 ? Math.min(es.asOf, Date.now()) : Date.now();
+  const quoteAgeMin = (Date.now() - quoteAt) / 60_000;
+  if (quoteAgeMin > STALE_QUOTE_MIN) {
+    const reopenGrace = eveningActive && minutes < FUTURES_OPEN_MIN + 25;
+    const holiday = !(await getMarketCalendar()).isTradingDay(night);
+    return { active: true, fired, errors: reopenGrace || holiday ? null : [`ES quote is stale: newest trade is ${Math.round(quoteAgeMin)} minutes old`] };
+  }
+
+  // Persist the sample, stamped with the QUOTE's minute, for range queries and the ignition lookback.
+  const barTime = new Date(Math.floor(quoteAt / 60_000) * 60_000).toISOString();
+  const { error: sampleError } = await admin.from("index_bar_samples").upsert({ symbol: "ES", bar_time: barTime, price: es.price, source: es.source }, { onConflict: "symbol,bar_time" });
+  const errors = sampleError ? [`ES sample not saved: ${sampleError.message}`] : [];
+  // Futures-only stretch: sample, never alert.
+  if (eveningActive && minutes < GTH_OPEN_MIN) return { active: true, fired, errors };
 
   // 1. GTH open read, once per night (~8:16-8:30 PM).
   if (minutes >= 1216 && minutes <= 1230 && gapPct != null) {
@@ -79,8 +111,12 @@ export async function runOvernightWatch(): Promise<{ active: boolean; fired: str
   }
 
   // 3. Overnight ignition: >=0.4% move inside ~30 minutes, max one alert per 2h window.
+  // The comparison sample must be 28-45 minutes older than THIS quote (samples carry quote
+  // times): an older one (a gap in sampling, or the previous night) is not a "30 minute"
+  // move and must not raise this alert.
   const { data: lookback } = await admin.from("index_bar_samples").select("price").eq("symbol", "ES")
-    .lte("bar_time", new Date(Date.now() - 28 * 60_000).toISOString())
+    .lte("bar_time", new Date(quoteAt - 28 * 60_000).toISOString())
+    .gte("bar_time", new Date(quoteAt - 45 * 60_000).toISOString())
     .order("bar_time", { ascending: false }).limit(1).maybeSingle();
   const past = Number(lookback?.price);
   if (past > 0) {
@@ -96,7 +132,7 @@ export async function runOvernightWatch(): Promise<{ active: boolean; fired: str
   // 4. Early read (~7:26-7:40 AM): the night's story before the 9:25 card.
   if (minutes >= 446 && minutes <= 460 && gapPct != null) {
     const { data: nightRows } = await admin.from("index_bar_samples").select("price").eq("symbol", "ES")
-      .gte("bar_time", new Date(Date.now() - 13 * 3_600_000).toISOString()).order("bar_time");
+      .gte("bar_time", new Date(Date.now() - 13.75 * 3_600_000).toISOString()).order("bar_time"); // back to the 18:00 reopen
     const prices = (nightRows ?? []).map(row => Number(row.price)).filter(price => price > 0);
     const high = prices.length ? Math.max(...prices) : es.price;
     const low = prices.length ? Math.min(...prices) : es.price;
@@ -105,5 +141,5 @@ export async function runOvernightWatch(): Promise<{ active: boolean; fired: str
       `The night's ES range: ${low.toFixed(2)} – ${high.toFixed(2)}, now ${es.price.toFixed(2)} (implied SPX gap ${gapPct >= 0 ? "+" : ""}${gapPct.toFixed(2)}%). Overnight SPX trading closes 9:25; the Morning Card lands 9:25 with the official qualify/stand-down verdict.`)) fired.push("digest");
   }
 
-  return { active: true, fired };
+  return { active: true, fired, errors };
 }

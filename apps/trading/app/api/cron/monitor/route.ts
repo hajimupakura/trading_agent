@@ -237,7 +237,7 @@ export async function GET(request: Request) {
   // Overnight SPX watch (Cboe GTH, 8:15 PM-9:25 AM): ES-futures sampling + alerts
   // (gap thresholds, ignition, open/early reads). Watch-only — overnight execution
   // is the user's hand on Robinhood; Alpaca can't trade index options off-hours.
-  const overnight = await tick.optional("overnight-watch", () => runOvernightWatch().catch(error => { console.error("overnight watch failed", error); return { active:false, fired:[] as string[] }; }));
+  const overnight = await tick.optional("overnight-watch", () => runOvernightWatch().catch(error => { console.error("overnight watch failed", error); return { active:false, fired:[] as string[], errors:[error instanceof Error ? error.message : String(error)] as string[] | null }; }));
   // Overnight news sentry: the watch's EAR — macro-shock headlines triaged by LLM
   // during GTH hours, paging (max 3/night) with the live ES read attached.
   await tick.optional("overnight-sentry", async () => {
@@ -284,6 +284,9 @@ export async function GET(request: Request) {
     "scan-coverage": skippedWatch.length ? [`deadline hit: ${skippedWatch.length} names skipped (${skippedWatch.join(",")})`] : [],
     "pullback-grade": pullbackGrades === null ? null : pullbackGrades.errors,
     "sec-events": secEvents ?? null,
+    // Overnight eyes: a sample that found no ES quote, or did not save, reports here
+    // (samples are 5 minutes apart, so three in a row is about 15 blind minutes).
+    "overnight-watch": overnight?.errors ?? null,
     // Tick budget: a tick that ran past the warning mark, or had to skip / cut off
     // optional steps to protect the alarms, reports here — three in a row page. (A
     // tick that is killed outright never gets this far; the watchdog covers that.)

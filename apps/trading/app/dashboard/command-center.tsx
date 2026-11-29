@@ -82,7 +82,10 @@ export function CommandCenterView({ userEmail }: { userEmail:string | null }) {
   const [ticketMessage, setTicketMessage] = useState<{ tone:"success"|"error"; text:string } | null>(null);
   const [critique, setCritique] = useState<string | null>(null);
   const [critiqueBusy, setCritiqueBusy] = useState(false);
-  const [futures, setFutures] = useState<{ rows:Array<{ label:string; product:string; ticker:string; price:number; changePct:number|null; prevSettle:number|null; source:string }>; note:string|null; asOf:number } | null>(null);
+  const [futures, setFutures] = useState<{ rows:Array<{ label:string; product:string; ticker:string; price:number; changePct:number|null; prevSettle:number|null; source:string; asOf?:number }>; note:string|null; asOf:number } | null>(null);
+  // Why the futures strip has no fresh data, if it doesn't (2026-11-29: a failed request used
+  // to hide the strip, or leave old numbers up, with no word to the user).
+  const [futuresError, setFuturesError] = useState<string | null>(null);
   const [livePrice, setLivePrice] = useState<{ symbol:string; price:number; at:number } | null>(null);
   type HorizonTab = 0|1|2|"1M"|"3M"|"6M"|"9M"|"1Y";
   const [selectedHorizon, setSelectedHorizon] = useState<HorizonTab>(0);
@@ -174,7 +177,14 @@ export function CommandCenterView({ userEmail }: { userEmail:string | null }) {
 
   // Futures glimpse: overnight/weekend direction from ES/NQ/YM (delayed ~10 min).
   useEffect(() => {
-    const load = async () => { try { const response = await fetch("/api/futures", { cache:"no-store" }); if (response.ok) setFutures(await response.json()); } catch { /* strip simply stays hidden */ } };
+    const load = async () => {
+      try {
+        const response = await fetch("/api/futures", { cache:"no-store" });
+        if (response.ok) { setFutures(await response.json()); setFuturesError(null); return; }
+        const body = await response.json().catch(() => null) as { error?:string } | null;
+        setFuturesError(body?.error ?? `request failed (${response.status})`);
+      } catch { setFuturesError("could not reach the server"); }
+    };
     void load();
     const timer = window.setInterval(load, 60_000);
     return () => window.clearInterval(timer);
@@ -365,7 +375,23 @@ export function CommandCenterView({ userEmail }: { userEmail:string | null }) {
                   </strong>
                 </div>
               ))}
-              <div><span>OVERNIGHT TAPE</span><strong>{new Date(futures.asOf).toLocaleTimeString("en-US", { hour:"numeric", minute:"2-digit" })} · delayed</strong></div>
+              {(() => {
+                // The time of the newest QUOTE, not of our request: at the 6 PM reopen the feed
+                // (about 10 minutes delayed) still shows the prior close for the first minutes.
+                const quoteAt = Math.max(0, ...futures.rows.map(row => row.asOf ?? 0)) || futures.asOf;
+                const ageMin = (Date.now() - quoteAt) / 60_000;
+                const when = new Date(quoteAt).toLocaleString("en-US", ageMin > 12 * 60 ? { weekday:"short", hour:"numeric", minute:"2-digit" } : { hour:"numeric", minute:"2-digit" });
+                return (
+                  <div>
+                    <span>QUOTES AS OF</span>
+                    <strong>{when} · {futuresError ? `refresh failing (${futuresError})` : ageMin > 25 ? "no newer quote — market closed or feed stalled" : "about 10 min delayed"}</strong>
+                  </div>
+                );
+              })()}
+            </section>
+          ) : futuresError ? (
+            <section className="paper-strip" title="Front-month futures — quotes are ~10 minutes delayed">
+              <div><span>FUTURES</span><strong>Data unavailable — {futuresError}. Retrying every minute.</strong></div>
             </section>
           ) : null}
 
