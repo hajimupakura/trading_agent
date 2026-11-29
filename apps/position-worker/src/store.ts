@@ -1,6 +1,7 @@
 import { createClient } from "@supabase/supabase-js";
 import { config } from "./config.js";
 import { dteFromOcc } from "./exit-engine.js";
+import { resolveExitMode } from "./exit-mode.js";
 import type { AlpacaOrder, ManagedPosition, SignalMarket } from "./types.js";
 
 const db = createClient(config.supabaseUrl,config.SUPABASE_SECRET_KEY,{auth:{persistSession:false,autoRefreshToken:false}});
@@ -28,7 +29,7 @@ export async function adoptBrokerPosition(alpacaSymbol:string,entryPrice:number,
 }
 export async function getManagedPosition(alpacaSymbol:string,entryPrice:number,orders:AlpacaOrder[]):Promise<ManagedPosition|null> {
   const ticker = `O:${alpacaSymbol}`;
-  const { data:entries, error } = await db.from("paper_trade_orders").select("user_id,signal_id,alpaca_order_id,created_at,risk_snapshot").eq("contract_ticker",ticker).eq("action","buy_to_open").order("created_at",{ascending:false}).limit(5);
+  const { data:entries, error } = await db.from("paper_trade_orders").select("id,user_id,signal_id,alpaca_order_id,created_at,risk_snapshot").eq("contract_ticker",ticker).eq("action","buy_to_open").order("created_at",{ascending:false}).limit(5);
   if (error) throw new Error(`db error: ${error.message}`);
   // Prefer the app's own journal over a worker adoption row: if the worker adopted a fill
   // in the moment before the app's journal landed, the adoption row can be the NEWER one,
@@ -40,11 +41,43 @@ export async function getManagedPosition(alpacaSymbol:string,entryPrice:number,o
   const snapshot = (entry.risk_snapshot ?? null) as { strategy?:string; sourceSignalId?:string; dteTest?:{ arm?:string } } | null;
   const contextSignalId = entry.signal_id ?? snapshot?.sourceSignalId ?? null;
   const testTwin = snapshot?.dteTest?.arm === "next-expiry";
+  // Adoption rows whose race has not been reconciled yet (see the one-time recovery below).
+  const openAdoptions = (entries ?? []).filter(row => { const snap = row.risk_snapshot as { adopted?:boolean; modeReconciled?:boolean } | null; return snap?.adopted === true && snap?.modeReconciled !== true; });
+  const wasAdopted = openAdoptions.length > 0;
   const [{data:signal,error:signalError},{data:state,error:stateError}] = await Promise.all([
     contextSignalId ? db.from("option_signals").select("action,setup,market_snapshot").eq("signal_id",contextSignalId).maybeSingle() : Promise.resolve({data:null,error:null} as {data:null,error:null}),
     db.from("paper_position_monitors").select("peak_bid,opened_at,close_order_id,close_order_submitted_at,exit_mode,last_quote_at").eq("contract_ticker",ticker).maybeSingle(),
   ]);
   if (signalError) throw signalError; if (stateError) throw stateError;
+  // ONE-TIME recovery of a swarm that was adopted before its journal landed (stored as
+  // "trend"): put convexity back on the monitor, then mark the adoption rows reconciled, so
+  // a later deliberate switch to RIDE is never undone (Codex 11/28). Marking is retried on
+  // every cycle until it sticks, whatever the mode is by then; a failed monitor write marks
+  // nothing and the next cycle tries again.
+  let storedMode = state?.exit_mode == null ? null : String(state.exit_mode);
+  let unreconciledAdoption = wasAdopted;
+  if (snapshot?.strategy === "convexity-swarm" && wasAdopted) {
+    let settled = storedMode !== "trend"; // nothing (left) to recover
+    if (!settled) {
+      const { data:fixed, error:modeError } = await db.from("paper_position_monitors").update({ exit_mode:"convexity", updated_at:new Date().toISOString() }).eq("contract_ticker",ticker).eq("exit_mode","trend").select("contract_ticker");
+      if (modeError) console.error("swarm exit-mode recovery failed", ticker, modeError.message);
+      else if (fixed?.length) { storedMode = "convexity"; settled = true; }
+      else {
+        // The mode changed between our read and the write (a user choice): use the fresh value.
+        const { data:fresh, error:freshError } = await db.from("paper_position_monitors").select("exit_mode").eq("contract_ticker",ticker).maybeSingle();
+        if (freshError) console.error("swarm exit-mode re-read failed", ticker, freshError.message);
+        else if (fresh) { storedMode = fresh.exit_mode == null ? null : String(fresh.exit_mode); settled = storedMode !== "trend"; }
+      }
+    }
+    if (settled) {
+      let marked = true;
+      for (const row of openAdoptions) {
+        const { error:markError } = await db.from("paper_trade_orders").update({ risk_snapshot:{ ...(row.risk_snapshot as Record<string, unknown>), modeReconciled:true } }).eq("id",row.id);
+        if (markError) { marked = false; console.error("swarm adoption reconcile mark failed", ticker, markError.message); }
+      }
+      if (marked) unreconciledAdoption = false;
+    }
+  }
   const brokerEntry = orders.find(order => order.id === entry.alpaca_order_id);
   const occSide = /\d{6}P\d{8}$/.test(alpacaSymbol) ? "put" : "call";
   // Manual entries have no signal row: side comes from the OCC symbol and the market
@@ -53,19 +86,10 @@ export async function getManagedPosition(alpacaSymbol:string,entryPrice:number,o
   return { ticker,alpacaSymbol,side:signal ? (signal.action === "enter_put" ? "put":"call") : occSide,quantity:1,entryPrice,
     peakBid:Number(state?.peak_bid ?? entryPrice),openedAt:Date.parse(state?.opened_at ?? brokerEntry?.filled_at ?? entry.created_at),signalId:contextSignalId,userId:entry.user_id,sameDayRules:testTwin,
     market,closeOrderId:state?.close_order_id ?? null,closeOrderSubmittedAt:state?.close_order_submitted_at ? Date.parse(state.close_order_submitted_at):null,lastQuoteAt:state?.last_quote_at ? Date.parse(state.last_quote_at):null,
-    // First sighting (no monitor row yet): convexity-sleeve entries (journaled with
-    // strategy 'convexity-swarm') get the time-only convexity profile, scalp signals
-    // get the scalp profile, opening drives get the drive profile (trail suspended
-    // until 10:00), other 3+ day contracts are swings defaulting to trend (RIDE).
-    // Existing rows keep their stored mode.
-    // A next-expiry test contract is never RIDE, even if a race stored it as trend before
-    // its journal landed (the worker adopts unjournaled fills; Codex review 2026-11-28).
-    exitMode:state && !(testTwin && state.exit_mode === "trend") ? (["trend","scalp","drive","thesis","convexity"].includes(String(state.exit_mode)) ? state.exit_mode as "trend"|"scalp"|"drive"|"thesis"|"convexity" : "burst")
-      : (snapshot?.strategy === "convexity-swarm" ? "convexity"
-        // A next-expiry test contract (paper primary since 11/28) gets the same-day mode
-        // regardless of its own expiry (never RIDE).
-        : testTwin ? ((signal as {setup?:string}|null)?.setup === "opening_drive" ? "drive" : "burst")
-        : (signal as {setup?:string}|null)?.setup === "scalp_reclaim" ? "scalp" : (signal as {setup?:string}|null)?.setup === "opening_drive" ? "drive" : (dteFromOcc(alpacaSymbol) ?? 0) >= 3 ? "trend" : "burst") };
+    // Stored mode wins, except a "trend" left behind by the adoption race on a next-expiry
+    // test contract or an adopted swarm (rules and history in exit-mode.ts).
+    exitMode:resolveExitMode({ hasMonitor:state != null, storedMode, swarm:snapshot?.strategy === "convexity-swarm", testTwin, wasAdopted:unreconciledAdoption,
+      setup:(signal as {setup?:string}|null)?.setup ?? null, dte:dteFromOcc(alpacaSymbol) ?? 0 }) };
 }
 export async function saveMonitor(position:ManagedPosition,input:{bid:number;ask:number;quoteAt:number;status:string;exitReason?:string|null;closeOrderId?:string|null;error?:string|null}) {
   const { error } = await db.from("paper_position_monitors").upsert({ contract_ticker:position.ticker,user_id:position.userId,signal_id:position.signalId,status:input.status,entry_price:position.entryPrice,peak_bid:position.peakBid,latest_bid:input.bid,latest_ask:input.ask,opened_at:new Date(position.openedAt).toISOString(),last_quote_at:new Date(input.quoteAt).toISOString(),exit_reason:input.exitReason ?? null,close_order_id:input.closeOrderId ?? position.closeOrderId,last_error:input.error ?? null,exit_mode:position.exitMode,updated_at:new Date().toISOString() });

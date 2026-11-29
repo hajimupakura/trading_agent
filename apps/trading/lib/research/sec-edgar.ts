@@ -26,7 +26,11 @@ const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 async function secJson<T>(url: string, deadline: number): Promise<T> {
   if (Date.now() > deadline) throw new Error("sec: time budget exhausted — request fewer symbols");
   await pause(150); // ~6 requests/second at most
-  const response = await fetch(url, { headers: secHeaders(), cache: "no-store", signal: AbortSignal.timeout(15_000) });
+  // Each request is bounded by what is left of the caller's deadline (Codex 11/28: a fixed
+  // 15 s timeout let one slow response run far past an 8 s per-symbol budget).
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new Error("sec: time budget exhausted — request fewer symbols");
+  const response = await fetch(url, { headers: secHeaders(), cache: "no-store", signal: AbortSignal.timeout(Math.min(15_000, remaining)) });
   if (!response.ok) throw new Error(`sec: ${response.status} for ${url.replace(SEC_DATA, "").replace(SEC_WWW, "")}`);
   return response.json() as Promise<T>;
 }

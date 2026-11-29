@@ -8,7 +8,7 @@ import { getMarketCalendar } from "@/lib/market/calendar-server";
 import { eligibleBySessions } from "@/lib/options/session-dte";
 import { loadRiskSettings } from "@/lib/settings/risk-settings";
 import { activeEarningsGuard } from "@/lib/options/earnings-guard";
-import { earningsTag, type EarningsTag } from "@/lib/news/sec-events";
+import { costGate, earningsTagCapped, flowSplit } from "./entry-context";
 import { recordShadowSkip } from "@/lib/options/shadow-ledger";
 import type { entryGateDecision } from "@/lib/ml/entry-gate";
 import type { CommandCenter } from "@/lib/options/types";
@@ -351,19 +351,14 @@ async function evaluateAutoEntry(snapshot: CommandCenter | null, underlying: str
   // Record-only entry context (no veto): the spread paid, a stricter cost screen's
   // verdict, and the unsigned short-dated call/put volume split. These are the ideas the
   // history could not test (no historical quotes or flow); real fills will judge them.
-  const shortDated = (snapshot?.contracts ?? []).filter(row => row.dte <= 7);
-  const callVolume = shortDated.filter(row => row.side === "call").reduce((sum, row) => sum + row.volume, 0);
-  const putVolume = shortDated.filter(row => row.side === "put").reduce((sum, row) => sum + row.volume, 0);
   // Earnings phase from SEC filings (record-only, 2026-11-28): react / drift_1..5 / other,
-  // unscheduled 8-Ks since the prior close, Form 144 count. Capped at 3 s; never blocks.
-  const earnings = await Promise.race([
-    earningsTag(underlying, signal.market.asOf),
-    new Promise<EarningsTag>(resolve => setTimeout(() => resolve({ status: "error", error: "earnings tag timed out (3s)" }), 3_000)),
-  ]);
+  // unscheduled 8-Ks since the prior close, Form 144 count. Awaited BEFORE the order (capped
+  // at 3 s, normally a fraction of a second) so the journal row follows the order with no
+  // gap — the worker adopts any filled position it finds unjournaled (Codex 11/28).
   const entryContext = {
-    earnings,
-    costGate: { spreadPct: contract.spreadPct, sameDaySpreadPct: sameDayPick.spreadPct, wouldSkipAt3pct: contract.spreadPct > 3, wouldSkipAt5pct: contract.spreadPct > 5 },
-    flow: { callVolume, putVolume, sameSideShare: callVolume + putVolume > 0 ? Number(((signal.action === "enter_call" ? callVolume : putVolume) / (callVolume + putVolume)).toFixed(3)) : null, signed: false },
+    earnings: await earningsTagCapped(underlying, signal.market.asOf),
+    costGate: costGate(contract.spreadPct, sameDayPick.spreadPct),
+    flow: flowSplit(snapshot?.contracts ?? [], signal.action === "enter_call" ? "call" : "put"),
   };
   const outsideBudget = budgetReason != null;
   const clientOrderId = `velocity-auto-${signal.id}`.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);

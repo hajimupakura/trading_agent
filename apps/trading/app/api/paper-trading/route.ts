@@ -10,6 +10,7 @@ import { TRADE_UNDERLYINGS, type TradeUnderlying } from "@/lib/options/types";
 import {loadRiskSettings} from "@/lib/settings/risk-settings";
 import {createAlert} from "@/lib/alerts/server";
 import { activeEconomicGuard } from "@/lib/options/economic-calendar";
+import { costGate, earningsTagCapped, spreadPctOf } from "@/lib/alpaca/entry-context";
 
 export const dynamic = "force-dynamic";
 const requestSchema = z.object({
@@ -75,13 +76,15 @@ export async function POST(request:Request) {
     // Submit at the midpoint, not the ask — the position worker escalates the limit toward
     // the ask if unfilled and cancels a stale entry, so we stop paying the full spread.
     const entryLimit = Math.max(.01, Number(contract.midpoint.toFixed(2)));
+    // Record-only entry context, read before the order (3 s cap) so the journal is not held up after it.
+    const entryContext = { earnings: await earningsTagCapped(parsed.data.underlying, signal.market.asOf), costGate: costGate(spreadPctOf(contract.bid, contract.ask)) };
     const order = await submitPaperOptionOrder({ symbol:contract.ticker, limitPrice:entryLimit, clientOrderId, quantity:risk.quantity });
     await createAlert({userId:user.id,signalId:signal.id,eventKey:`paper-entry-${order.id}`,severity:"success",title:"Paper entry submitted",body:`BUY ${risk.quantity} ${contract.ticker} at a $${entryLimit.toFixed(2)} midpoint limit (ask $${contract.ask.toFixed(2)}) · maximum debit $${risk.debit.toFixed(0)}`,metadata:{orderId:order.id,contractTicker:contract.ticker,limitPrice:entryLimit,maxDebit:risk.debit,quantity:risk.quantity,status:order.status}}).catch(error=>console.error("Entry alert failed",error));
     const { error:journalError } = await createAdminClient().from("paper_trade_orders").insert({
       user_id:user.id, signal_id:signal.id, alpaca_order_id:order.id, client_order_id:order.client_order_id,
       action:"buy_to_open", underlying:parsed.data.underlying, contract_ticker:contract.ticker,
       quantity:risk.quantity, order_type:"limit", limit_price:entryLimit, max_debit:risk.debit, status:order.status,
-      risk_snapshot:{ equity:risk.equity, dayPnl:risk.dayPnl, rules:settings,systemCaps:PAPER_RULES }, broker_response:order,
+      risk_snapshot:{ entryContext, equity:risk.equity, dayPnl:risk.dayPnl, rules:settings,systemCaps:PAPER_RULES }, broker_response:order,
     });
     if (journalError) return Response.json({ ok:true, warning:"Order was submitted, but journal persistence failed", order, detail:journalError.message });
     return Response.json({ ok:true, order });
@@ -128,13 +131,16 @@ async function manualOrder(userId:string, input:{ underlying:string; contractTic
     if (tradesToday >= settings.maxTradesPerDay) errors.push(`Maximum ${settings.maxTradesPerDay} entries per day reached`);
     if (errors.length) return Response.json({ error:"Order blocked by risk controls", reasons:errors }, { status:422 });
     const clientOrderId = `velocity-manual-${Date.now()}`.slice(0, 48);
+    // Record-only entry context, read before the order (3 s cap). A hand pick has no
+    // signal bar, so the tag uses the bar before the current minute as its cutoff.
+    const entryContext = { earnings: await earningsTagCapped(input.underlying), costGate: costGate(spreadPctOf(contract.bid, contract.ask)) };
     const order = await submitPaperOptionOrder({ symbol:contract.ticker, limitPrice, clientOrderId, quantity });
     await createAlert({ userId, eventKey:`paper-entry-${order.id}`, severity:"success", title:"Manual paper entry submitted", body:`BUY ${quantity} ${contract.ticker} at a $${limitPrice.toFixed(2)} limit · maximum debit $${debit.toFixed(0)} · picked from the leaderboard`, metadata:{ orderId:order.id, contractTicker:contract.ticker, limitPrice, quantity, manual:true } }).catch(error => console.error("Manual entry alert failed", error));
     const { error:journalError } = await createAdminClient().from("paper_trade_orders").insert({
       user_id:userId, signal_id:null, alpaca_order_id:order.id, client_order_id:order.client_order_id,
       action:"buy_to_open", underlying:input.underlying, contract_ticker:contract.ticker,
       quantity, order_type:"limit", limit_price:limitPrice, max_debit:debit, status:order.status,
-      risk_snapshot:{ manual:true, equity, rules:settings }, broker_response:order,
+      risk_snapshot:{ manual:true, entryContext, equity, rules:settings }, broker_response:order,
     });
     if (journalError) return Response.json({ ok:true, warning:"Order was submitted, but journal persistence failed", order, detail:journalError.message });
     return Response.json({ ok:true, order });

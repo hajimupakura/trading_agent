@@ -1,4 +1,5 @@
 import "server-only";
+import { costGate, earningsTagCapped, flowSplit, spreadPctOf } from "./entry-context";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createAlert } from "@/lib/alerts/server";
 import { getPaperTradingState, submitPaperOptionOrder } from "./paper";
@@ -179,6 +180,10 @@ async function evaluate(snapshot: CommandCenter | null, underlying: string): Pro
   const limit = usingExtra && extraMaxPrice != null ? Math.min(mid, extraMaxPrice) : mid;
   const quantity = Math.min(RULES.maxContracts, Math.floor(RULES.maxPremium / (limit * 100)));
   if (quantity < 1) return { entered: null, skipped: `pick ${contract.ticker} costs $${(limit * 100).toFixed(0)} — over the $${RULES.maxPremium} budget` };
+  // Record-only entry context, same shape as the autonomous lane (2026-11-28 audit: swarms
+  // carried none). Awaited BEFORE the order (3 s cap) so the journal follows the order with
+  // no gap: a swarm the worker adopts unjournaled keeps the wrong exit mode (Codex 11/28).
+  const entryContext = { earnings: await earningsTagCapped(underlying, signal.market.asOf), costGate: costGate(spreadPctOf(contract.bid, contract.ask)), flow: flowSplit(snapshot?.contracts ?? [], side) };
   const order = await submitPaperOptionOrder({ symbol: contract.ticker, limitPrice: limit, clientOrderId: convClientId(signal.id), quantity });
   // paper_trade_orders allows ONE buy_to_open per signal_id (unique index). Since explore
   // mode (2026-11-25) the equity sleeve usually takes the same signal a second earlier,
@@ -192,7 +197,7 @@ async function evaluate(snapshot: CommandCenter | null, underlying: string): Pro
     user_id: owner.id, signal_id: (swarmOnly ? null : signal.id) as string | null, alpaca_order_id: order.id, client_order_id: order.client_order_id,
     action: "buy_to_open", underlying, contract_ticker: contract.ticker,
     quantity, order_type: "limit", limit_price: limit, max_debit: limit * quantity * 100, status: order.status,
-    risk_snapshot: { autonomous: true, strategy: "convexity-swarm", sourceSignalId: signal.id, legPct: Number(legPct.toFixed(2)), spot, otmPct: Number((Math.abs(contract.strike / spot - 1) * 100).toFixed(1)), expiration, dte, ...(usingExtra ? { userExtra: true, maxPrice: extraMaxPrice } : {}), ...(swarmOnly ? { swarmOnlyTrigger: true, setup: signal.setup } : {}) },
+    risk_snapshot: { autonomous: true, strategy: "convexity-swarm", entryContext, sourceSignalId: signal.id, legPct: Number(legPct.toFixed(2)), spot, otmPct: Number((Math.abs(contract.strike / spot - 1) * 100).toFixed(1)), expiration, dte, ...(usingExtra ? { userExtra: true, maxPrice: extraMaxPrice } : {}), ...(swarmOnly ? { swarmOnlyTrigger: true, setup: signal.setup } : {}) },
     broker_response: order,
     decision_bid: contract.bid, decision_ask: contract.ask, decision_quote_at: contract.quoteUpdatedAt ? new Date(contract.quoteUpdatedAt).toISOString() : null,
   };

@@ -1,4 +1,5 @@
 import "server-only";
+import { costGate, earningsTagCapped, spreadPctOf } from "./entry-context";
 import { getMarketCalendar } from "@/lib/market/calendar-server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createAlert } from "@/lib/alerts/server";
@@ -69,6 +70,9 @@ export async function runPaperTicketQueue(): Promise<{ placed: number; skipped: 
         placed++; continue;
       }
       const ask = quote.ask;
+      // Record-only entry context, read before the order (3 s cap) so nothing waits after it.
+      const ticketUnderlying = (/^O:([A-Z]+?)\d{6}/.exec(String(ticket.contract_ticker))?.[1] ?? "").replace(/W$/, "");
+      const entryContext = { earnings: await earningsTagCapped(ticketUnderlying), costGate: costGate(spreadPctOf(quote.bid, quote.ask)) };
       const order = await submitPaperOptionOrder({ symbol: String(ticket.contract_ticker), limitPrice: ask, clientOrderId, quantity: Number(ticket.quantity) });
       // Pre-create the monitor row so the worker adopts with the requested exit mode
       // (trend = ride the thesis, no same-day flat; worker preserves stored modes).
@@ -83,10 +87,10 @@ export async function runPaperTicketQueue(): Promise<{ placed: number; skipped: 
       if (monitorError) console.error("ticket monitor pre-create failed", ticket.contract_ticker, monitorError.message);
       await admin.from("paper_trade_orders").insert({
         user_id: owner.id, signal_id: null, alpaca_order_id: order.id, client_order_id: order.client_order_id,
-        action: "buy_to_open", underlying: (/^O:([A-Z]+?)\d{6}/.exec(String(ticket.contract_ticker))?.[1] ?? "").replace(/W$/, ""),
+        action: "buy_to_open", underlying: ticketUnderlying,
         contract_ticker: ticket.contract_ticker, quantity: ticket.quantity, order_type: "limit",
         limit_price: ask, max_debit: ask * Number(ticket.quantity) * 100, status: order.status,
-        risk_snapshot: { strategy: ticket.strategy, queued: true, note: ticket.note ?? null }, broker_response: order,
+        risk_snapshot: { strategy: ticket.strategy, queued: true, note: ticket.note ?? null, entryContext }, broker_response: order,
       });
       await admin.from("paper_ticket_queue").update({ status: "placed", result: { orderId: order.id, limitPrice: ask } }).eq("id", ticket.id);
       await createAlert({

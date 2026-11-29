@@ -86,3 +86,30 @@ export function secCategory(form: string, items: string): string | null {
   if (/13D|13G/i.test(form)) return "H";
   return null;
 }
+
+// --- refresh schedule for the filings feed (pure; used by sec-events.ts)
+const REFRESH_EVERY_MIN = 50;
+// Weekdays 06:20-17:35 ET. Inside the window a symbol is DUE when its last attempt is
+// older than 50 minutes (2026-11-28 audit: the first version ran only at exactly :23, so
+// one busy tick lost the whole hour with no retry). A skipped or cut-off tick now simply
+// picks up the remaining symbols a minute later.
+export function inRefreshWindow(now: Date): boolean {
+  const weekday = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", weekday: "short" }).format(now);
+  if (weekday === "Sat" || weekday === "Sun") return false;
+  const { minutes } = etClock(now);
+  return minutes >= 6 * 60 + 20 && minutes <= 17 * 60 + 35;
+}
+
+export function dueSymbols(symbols: string[], lastAttempt: Map<string, number>, nowMs: number): string[] {
+  return symbols.filter(symbol => { const at = lastAttempt.get(symbol); return at == null || !Number.isFinite(at) || nowMs - at > REFRESH_EVERY_MIN * 60_000; });
+}
+
+
+// Health for the heartbeat, read from the PERSISTED state rather than from one tick's
+// return value (Codex 11/28: a refresh cut off by the tick cap finished in the background
+// and its failure never reached the heartbeat). Failing = at least one symbol has been
+// attempted and none of the attempted symbols' latest attempts succeeded.
+export function refreshHealth(rows: Array<{ symbol: string; ok: boolean; error: string | null }>): string[] {
+  if (!rows.length || rows.some(row => row.ok)) return [];
+  return [`all ${rows.length} attempted symbols failed: ${rows.find(row => row.error)?.error ?? "unknown"}`];
+}

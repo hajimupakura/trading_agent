@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { MarketCalendar } from "@/lib/market/calendar";
-import { earningsPhase, reactionSession, secCategory, type SecEventRow } from "./earnings-phase";
+import { dueSymbols, earningsPhase, inRefreshWindow, reactionSession, refreshHealth, secCategory, type SecEventRow } from "./earnings-phase";
 
 const cal = new MarketCalendar(); // built-in NYSE table
 const at = (iso: string) => new Date(iso);
@@ -60,5 +60,31 @@ describe("overlapping releases (study precedence)", () => {
     const a = ev("E", "2026-11-17T21:20:00Z", "2.02", "a");
     const b = ev("E", "2026-11-19T21:20:00Z", "2.02", "b"); // reacts 11-20
     expect(earningsPhase([a, b], at("2026-11-20T15:00:00Z"), cal).phase).toBe("react");
+  });
+});
+
+describe("filings refresh schedule", () => {
+  it("runs on weekdays 06:20-17:35 ET only", () => {
+    expect(inRefreshWindow(at("2026-11-30T11:20:00Z"))).toBe(true);   // Mon 06:20 ET
+    expect(inRefreshWindow(at("2026-11-30T11:19:00Z"))).toBe(false);  // Mon 06:19 ET
+    expect(inRefreshWindow(at("2026-11-30T22:35:00Z"))).toBe(true);   // Mon 17:35 ET
+    expect(inRefreshWindow(at("2026-11-30T22:36:00Z"))).toBe(false);
+    expect(inRefreshWindow(at("2026-11-28T15:00:00Z"))).toBe(false);  // Saturday
+    expect(inRefreshWindow(at("2026-07-06T10:30:00Z"))).toBe(true);   // summer time: 06:30 EDT
+  });
+  it("a symbol is due when never tried or last tried over 50 minutes ago", () => {
+    const now = Date.parse("2026-11-30T15:00:00Z");
+    const last = new Map([["NVDA", now - 49 * 60_000], ["TSLA", now - 51 * 60_000], ["MU", NaN]]);
+    expect(dueSymbols(["NVDA", "TSLA", "MU", "AAPL"], last, now)).toEqual(["TSLA", "MU", "AAPL"]);
+  });
+});
+
+describe("filings refresh health", () => {
+  it("healthy before any attempt and while any symbol succeeds", () => {
+    expect(refreshHealth([])).toEqual([]);
+    expect(refreshHealth([{ symbol: "NVDA", ok: true, error: null }, { symbol: "TSLA", ok: false, error: "sec: 503" }])).toEqual([]);
+  });
+  it("failing when every attempted symbol failed", () => {
+    expect(refreshHealth([{ symbol: "NVDA", ok: false, error: "SEC_USER_AGENT is not set" }])).toEqual(["all 1 attempted symbols failed: SEC_USER_AGENT is not set"]);
   });
 });

@@ -3,36 +3,45 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { fetchSecFilings } from "@/lib/research/sec-edgar";
 import { WATCH_UNDERLYINGS } from "@/lib/options/types";
 import { getMarketCalendar } from "@/lib/market/calendar-server";
-import { earningsPhase, etClock, secCategory, type EarningsPhaseResult, type SecEventRow } from "./earnings-phase";
+import { dueSymbols, earningsPhase, etClock, inRefreshWindow, refreshHealth, secCategory, type EarningsPhaseResult, type SecEventRow } from "./earnings-phase";
 
 // SEC filings feed for the record-only earnings tag (2026-11-28, user: "build the
-// record-only earnings tag"). Hourly on weekdays (:23, 06:23-17:23 ET) each single name's
-// recent EDGAR submissions are upserted into sec_events. Earnings 8-Ks land ~16:05-16:30
-// (after close) or ~06:00-09:05 (pre-open), so the 06:23-09:23 runs catch every release
-// before the next open. The SEC identity comes only from SEC_USER_AGENT (owner-set);
-// without it every refresh fails and the tag reports status "stale" — visible on each
-// entry, never a silent "other".
+// record-only earnings tag"). On weekdays 06:20-17:35 ET each single name's recent EDGAR
+// submissions are upserted into sec_events about every 50 minutes (a symbol is due when
+// its last attempt is older than that, so a skipped or cut-off tick retries a minute
+// later). Earnings 8-Ks land ~16:05-16:30 (after close) or ~06:00-09:05 (pre-open), so
+// the morning runs catch every release before the next open. The SEC identity comes only
+// from SEC_USER_AGENT (owner-set); without it every refresh fails and the tag reports
+// status "stale" — visible on each entry, never a silent "other".
 
 const NO_FILINGS = new Set(["QQQ", "SLV", "GLD", "SPY", "SPX"]);
 export const SEC_SYMBOLS: string[] = WATCH_UNDERLYINGS.filter(symbol => !NO_FILINGS.has(symbol));
 const STALE_AFTER_MIN = 3 * 60;
 
-function inRefreshWindow(now: Date): boolean {
-  const weekday = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", weekday: "short" }).format(now);
-  if (weekday === "Sat" || weekday === "Sun") return false;
-  const { minutes } = etClock(now);
-  return minutes % 60 === 23 && minutes >= 6 * 60 && minutes <= 17 * 60 + 30;
-}
+const RUN_BUDGET_MS = 25_000;
+const SYMBOL_BUDGET_MS = 8_000;
 
-export async function refreshSecEvents(now = new Date(), options?: { force?: boolean }): Promise<{ ran: boolean; ok: string[]; failed: Record<string, string> }> {
-  if (!options?.force && !inRefreshWindow(now)) return { ran: false, ok: [], failed: {} };
+// health: null = outside the refresh window (did not run), [] = healthy, [..] = failing.
+export async function refreshSecEvents(now = new Date(), options?: { force?: boolean }): Promise<{ ran: boolean; ok: string[]; failed: Record<string, string>; health: string[] | null }> {
+  if (!options?.force && !inRefreshWindow(now)) return { ran: false, ok: [], failed: {}, health: null };
   const admin = createAdminClient();
+  const { data: stateRows, error: stateReadError } = await admin.from("sec_event_refresh").select("symbol,refreshed_at,ok,error");
+  if (stateReadError) { const message = `sec_event_refresh read: ${stateReadError.message}`; return { ran: true, ok: [], failed: { "*": message }, health: [message] }; }
+  const state = new Map((stateRows ?? []).map(row => [String(row.symbol), { symbol: String(row.symbol), at: Date.parse(String(row.refreshed_at)), ok: row.ok === true, error: row.error == null ? null : String(row.error) }]));
+  const lastAttempt = new Map([...state.values()].map(row => [row.symbol, row.at]));
+  // Never-attempted first, then the stalest: one bad symbol cannot hold the front of the queue.
+  const due = (options?.force ? [...SEC_SYMBOLS] : dueSymbols(SEC_SYMBOLS, lastAttempt, now.getTime()))
+    .sort((a, b) => (Number.isFinite(lastAttempt.get(a)) ? lastAttempt.get(a)! : 0) - (Number.isFinite(lastAttempt.get(b)) ? lastAttempt.get(b)! : 0));
   const since = new Date(now.getTime() - 30 * 86_400_000).toISOString().slice(0, 10);
-  const deadline = Date.now() + 25_000;
+  const runDeadline = Date.now() + RUN_BUDGET_MS;
   const ok: string[] = []; const failed: Record<string, string> = {};
-  for (const symbol of SEC_SYMBOLS) {
+  for (const symbol of due) {
+    // Out of run time BEFORE starting a symbol: leave it un-stamped for the next tick.
+    if (Date.now() > runDeadline - 1_000) break;
     try {
-      const { filings, missing } = await fetchSecFilings({ symbols: [symbol], since }, deadline);
+      // Each symbol gets its own budget, so a slow one fails alone, is stamped, and the
+      // loop moves on (Codex 11/28: an un-stamped timeout starved every later symbol).
+      const { filings, missing } = await fetchSecFilings({ symbols: [symbol], since }, Math.min(runDeadline, Date.now() + SYMBOL_BUDGET_MS));
       if (missing.length) throw new Error(`no SEC CIK for ${symbol}`);
       const rows = filings.flatMap(filing => {
         const category = secCategory(filing.form, filing.items);
@@ -45,16 +54,15 @@ export async function refreshSecEvents(now = new Date(), options?: { force?: boo
       }
       const { error: stateError } = await admin.from("sec_event_refresh").upsert({ symbol, refreshed_at: new Date().toISOString(), ok: true, error: null, rows: rows.length, last_ok_at: new Date().toISOString() });
       if (stateError) throw new Error(`sec_event_refresh upsert: ${stateError.message}`);
-      ok.push(symbol);
+      ok.push(symbol); state.set(symbol, { symbol, at: Date.now(), ok: true, error: null });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      failed[symbol] = message;
+      failed[symbol] = message; state.set(symbol, { symbol, at: Date.now(), ok: false, error: message });
       await admin.from("sec_event_refresh").upsert({ symbol, refreshed_at: new Date().toISOString(), ok: false, error: message.slice(0, 300), rows: 0 }).then(() => undefined, () => undefined);
-      if (message.includes("time budget") || message.includes("SEC_USER_AGENT")) break;
+      if (message.includes("SEC_USER_AGENT")) break; // the same for every symbol; do not hammer
     }
   }
-  // The monitor reports a run where every symbol failed to the heartbeat; partial runs are not failures.
-  return { ran: true, ok, failed };
+  return { ran: due.length > 0, ok, failed, health: refreshHealth([...state.values()].filter(row => SEC_SYMBOLS.includes(row.symbol))) };
 }
 
 export type EarningsTag =

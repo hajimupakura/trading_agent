@@ -216,13 +216,17 @@ export async function GET(request: Request) {
   });
   // Lottery-day detector v2 stamp (11:00-11:15 ET, once/day): day-shape + event
   // calendar scored by the walk-forward model; armed days page. Advisory only.
-  // SEC filings feed (weekdays :23, 06:23-17:23 ET): recent EDGAR submissions for the
-  // single names -> sec_events, read by the record-only earnings tag on paper entries.
-  // A run where EVERY symbol fails reports to the heartbeat (3 in a row page the owner).
+  // SEC filings feed (weekdays 06:20-17:35 ET, each symbol about every 50 minutes): recent
+  // EDGAR submissions for the single names -> sec_events, read by the record-only earnings
+  // tag on paper entries. Health comes from the persisted per-symbol state, so a refresh
+  // cut off by the tick cap still counts: no attempted symbol succeeding = failure (three
+  // ticks in a row page the owner). Outside the window it reports null (did not run).
+  // A tick too busy to reach this step also reports null, which never resets the failure
+  // streak, so failures keep counting on the ticks that do run; a run of busy ticks pages
+  // through the tick-budget job instead.
   const secEvents = await tick.optional("sec-events", async () => {
     const { refreshSecEvents } = await import("@/lib/news/sec-events");
-    return refreshSecEvents().then(result => result.ran ? (result.ok.length ? [] : [`all symbols failed: ${Object.values(result.failed)[0] ?? "unknown"}`]) : null)
-      .catch(error => [error instanceof Error ? error.message : String(error)]);
+    return refreshSecEvents().then(result => result.health).catch(error => [error instanceof Error ? error.message : String(error)]);
   });
   await tick.optional("lottery-stamp", async () => {
     const { runLotteryDayStamp } = await import("@/lib/ml/lottery-stamp");
