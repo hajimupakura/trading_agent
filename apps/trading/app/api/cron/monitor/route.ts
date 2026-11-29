@@ -216,6 +216,14 @@ export async function GET(request: Request) {
   });
   // Lottery-day detector v2 stamp (11:00-11:15 ET, once/day): day-shape + event
   // calendar scored by the walk-forward model; armed days page. Advisory only.
+  // SEC filings feed (weekdays :23, 06:23-17:23 ET): recent EDGAR submissions for the
+  // single names -> sec_events, read by the record-only earnings tag on paper entries.
+  // A run where EVERY symbol fails reports to the heartbeat (3 in a row page the owner).
+  const secEvents = await tick.optional("sec-events", async () => {
+    const { refreshSecEvents } = await import("@/lib/news/sec-events");
+    return refreshSecEvents().then(result => result.ran ? (result.ok.length ? [] : [`all symbols failed: ${Object.values(result.failed)[0] ?? "unknown"}`]) : null)
+      .catch(error => [error instanceof Error ? error.message : String(error)]);
+  });
   await tick.optional("lottery-stamp", async () => {
     const { runLotteryDayStamp } = await import("@/lib/ml/lottery-stamp");
     await runLotteryDayStamp().catch(error => console.error("lottery day stamp failed", error));
@@ -271,6 +279,7 @@ export async function GET(request: Request) {
     // watch names reports here — three consecutive degraded ticks page the user.
     "scan-coverage": skippedWatch.length ? [`deadline hit: ${skippedWatch.length} names skipped (${skippedWatch.join(",")})`] : [],
     "pullback-grade": pullbackGrades === null ? null : pullbackGrades.errors,
+    "sec-events": secEvents ?? null,
     // Tick budget: a tick that ran past the warning mark, or had to skip / cut off
     // optional steps to protect the alarms, reports here — three in a row page. (A
     // tick that is killed outright never gets this far; the watchdog covers that.)
