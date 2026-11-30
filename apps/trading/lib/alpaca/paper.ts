@@ -18,9 +18,14 @@ async function alpaca<T>(path: string, init: RequestInit = {}): Promise<T> {
   const payload = await response.json().catch(() => null);
   if (!response.ok) {
     const message = payload && typeof payload.message === "string" ? payload.message : `Alpaca request failed (${response.status})`;
-    throw new Error(message);
+    throw new AlpacaHttpError(message, response.status);
   }
   return payload as T;
+}
+// The broker ANSWERED and refused. Anything else thrown by a call (network failure,
+// timeout) is ambiguous: the request may still have been accepted.
+export class AlpacaHttpError extends Error {
+  constructor(message: string, readonly status: number) { super(message); this.name = "AlpacaHttpError"; }
 }
 
 export interface AlpacaAccount {
@@ -52,6 +57,21 @@ export async function submitPaperOptionSell(input: { symbol:string; limitPrice:n
     symbol:optionSymbolForAlpaca(input.symbol), qty:String(Math.max(1,Math.floor(input.quantity))), side:"sell", type:"limit", time_in_force:"day",
     limit_price:input.limitPrice.toFixed(2), client_order_id:input.clientOrderId, position_intent:"sell_to_close",
   }) });
+}
+// Cancel a working paper order (Alpaca answers 204 with no body; a filled order is refused).
+export async function cancelPaperOrder(orderId: string): Promise<void> {
+  await alpaca<unknown>(`/v2/orders/${encodeURIComponent(orderId)}`, { method:"DELETE" });
+}
+export async function getPaperOrder(orderId: string): Promise<AlpacaOrder> {
+  return alpaca<AlpacaOrder>(`/v2/orders/${encodeURIComponent(orderId)}`);
+}
+// Find an order by OUR client order id. null = the broker has no such order (404); any
+// other failure throws, because "could not check" must never be read as "does not exist".
+export async function findPaperOrderByClientId(clientOrderId: string): Promise<AlpacaOrder | null> {
+  const response = await fetch(`${PAPER_BASE_URL}/v2/orders:by_client_order_id?client_order_id=${encodeURIComponent(clientOrderId)}`, { cache: "no-store", headers: credentials(), signal: AbortSignal.timeout(5_000) });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`Alpaca order lookup failed (${response.status})`);
+  return await response.json() as AlpacaOrder;
 }
 export async function getRecentPaperOrders(){return alpaca<AlpacaOrder[]>("/v2/orders?status=all&limit=100&direction=desc&nested=true");}
 

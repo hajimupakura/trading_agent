@@ -99,7 +99,9 @@ export async function GET(request: Request) {
   let autoEntry: { entered: string | null; skipped?: string } = { entered: null };
   await tick.run("auto-entry", async () => {
     for (const candidate of autoCandidates) {
-      autoEntry = await runAutoEntry(candidate.snapshot, candidate.underlying).catch(error => { console.error("auto entry failed", candidate.underlying, error); return { entered:null, skipped:String(error) }; });
+      // The SPX test arm (optional, last inside the entry) must be done 36 s into the tick,
+      // leaving the steps after auto-entry their time.
+      autoEntry = await runAutoEntry(candidate.snapshot, candidate.underlying, { armDeadline: tickStartedAt + 36_000 }).catch(error => { console.error("auto entry failed", candidate.underlying, error); return { entered:null, skipped:String(error) }; });
       if (autoEntry.entered) break;
     }
   });

@@ -5,14 +5,15 @@ const m = vi.hoisted(() => ({ control: {} as Record<string, unknown>, inserts: [
 vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: () => ({ from(table: string) {
   const result = () => ({ data: table === "profiles" ? { id: "owner" } : table === "position_manager_control" ? m.control : [], error: null });
   const q: Record<string, unknown> = {};
-  for (const method of ["select", "eq", "gte", "neq", "limit"]) q[method] = () => q;
+  for (const method of ["select", "eq", "gte", "neq", "limit", "order"]) q[method] = () => q;
   q.single = q.maybeSingle = async () => table === "paper_trade_orders" ? { data: null, error: null } : result();
   q.then = (resolve: (v: unknown) => unknown) => Promise.resolve(result()).then(resolve);
   q.insert = async (row: Record<string, unknown>) => { m.inserts.push(row); return { error: null }; };
   return q;
 } }) }));
 vi.mock("@/lib/alerts/server", () => ({ createAlert: vi.fn(async () => undefined) }));
-vi.mock("./paper", () => ({ getPaperTradingState: async () => ({ account: { equity: "100000", options_buying_power: "100000" }, positions: [], orders: [] }), submitPaperOptionOrder: m.submit }));
+vi.mock("./paper", () => ({ getPaperTradingState: async () => ({ account: { equity: "100000", options_buying_power: "100000" }, positions: [], orders: [] }), submitPaperOptionOrder: m.submit, cancelPaperOrder: async () => undefined, getPaperOrder: async () => ({ status: "canceled", filled_qty: "0" }), findPaperOrderByClientId: async () => null, AlpacaHttpError: class extends Error {} }));
+vi.mock("@/lib/options/provider", () => ({ alpacaChainRows: async () => [] }));
 vi.mock("./risk", () => ({ PAPER_RULES: { cooldownMinutes: 10 }, computePositionSize: () => 1, entryCooldownActive: () => false, invalidAtEntry: () => false, validatePaperEntry: m.risk }));
 vi.mock("@/lib/market/calendar-server", () => ({ getMarketCalendar: async () => ({}) }));
 vi.mock("@/lib/settings/risk-settings", () => ({ loadRiskSettings: async () => ({ autoEntriesEnabled: true, paperTradingEnabled: true, maxTradesPerDay: 5 }) }));

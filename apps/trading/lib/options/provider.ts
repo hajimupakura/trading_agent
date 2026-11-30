@@ -41,7 +41,10 @@ interface AlpacaOptionSnapshot {
   impliedVolatility?: number | null;
   greeks?: { delta?: number | null; gamma?: number | null; theta?: number | null } | null;
 }
-export async function alpacaChainRows(underlying: Underlying, expiration: string, dte: number): Promise<Parameters<typeof rankContracts>[0]> {
+// `strict`: complete or nothing. Callers that pick ONE contract by rank across the whole
+// chain (the SPX 0.30-delta arm) must not select from a chain with a failed root or a
+// missing page, which the default mode tolerates and only logs.
+export async function alpacaChainRows(underlying: Underlying, expiration: string, dte: number, options?: { strict?: boolean }): Promise<Parameters<typeof rankContracts>[0]> {
   const headers = alpacaKeys();
   // The S&P 500 lists under TWO Cboe roots, and Alpaca addresses each as its own
   // underlying symbol: "SPX" carries only the AM-settled third-Friday monthlies
@@ -85,6 +88,7 @@ export async function alpacaChainRows(underlying: Underlying, expiration: string
   }
   const rows: Parameters<typeof rankContracts>[0] = [];
   const rootErrors: string[] = [];
+  const cutOff: string[] = [];
   for (const root of roots) {
     try {
       let pageToken: string | undefined; let pages = 0;
@@ -128,10 +132,12 @@ export async function alpacaChainRows(underlying: Underlying, expiration: string
         }
         pageToken = payload.next_page_token ?? undefined;
       } while (pageToken && ++pages < 4);
+      if (pageToken) cutOff.push(`${root} ${expiration}: more pages than the 4-page limit`);
     } catch (error) {
       rootErrors.push(String(error));
     }
   }
+  if (options?.strict && (rootErrors.length || cutOff.length)) throw new Error(`incomplete option chain: ${[...rootErrors, ...cutOff].join(" · ")}`);
   // All roots down = a real provider failure. One root down while the other answered
   // is degraded — log it loudly rather than discarding the good root, but never
   // swallow it silently: losing SPXW quietly would recreate the monthlies-only

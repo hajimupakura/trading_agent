@@ -1,14 +1,16 @@
 import "server-only";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createAlert } from "@/lib/alerts/server";
-import { getPaperTradingState, submitPaperOptionOrder } from "./paper";
+import { AlpacaHttpError, cancelPaperOrder, findPaperOrderByClientId, getPaperOrder, getPaperTradingState, submitPaperOptionOrder } from "./paper";
 import { PAPER_RULES, computePositionSize, entryCooldownActive, invalidAtEntry, validatePaperEntry } from "./risk";
 import { STOCK_FEED } from "./data-plan";
 import { getMarketCalendar } from "@/lib/market/calendar-server";
 import { eligibleBySessions } from "@/lib/options/session-dte";
 import { loadRiskSettings } from "@/lib/settings/risk-settings";
 import { activeEarningsGuard } from "@/lib/options/earnings-guard";
-import { costGate, earningsTagCapped, flowSplit } from "./entry-context";
+import { costGate, earningsTagCapped, flowSplit, spreadPctOf } from "./entry-context";
+import { DELTA_ARM, latestOutsideBudgetTickers, pickDeltaArm, SPXW_TICKER, type DeltaArmPick } from "./delta-arm";
+import { alpacaChainRows } from "@/lib/options/provider";
 import { recordShadowSkip } from "@/lib/options/shadow-ledger";
 import type { entryGateDecision } from "@/lib/ml/entry-gate";
 import type { CommandCenter } from "@/lib/options/types";
@@ -52,12 +54,14 @@ async function entriesToday(userId: string) {
 // position doesn't ping the phone every hour while the setup keeps re-firing.
 const SILENT_SKIPS = ["paper lane is SPX-only", "stale signal", "signal already traded", "already holding this contract", "already traded this name this side today", "opening hold", "scalp lane off", "morning budget"];
 
-export async function runAutoEntry(snapshot: CommandCenter | null, underlying: string): Promise<{ entered: string | null; skipped?: string }> {
+// `options.armDeadline`: absolute time by which the optional SPX test arm must be DONE
+// (the every-minute tick passes one so the arm can never eat the steps that follow).
+export async function runAutoEntry(snapshot: CommandCenter | null, underlying: string, options?: { armDeadline?: number }): Promise<{ entered: string | null; skipped?: string }> {
   // FAIL LOUD (2026-11-23): a throw inside the gate chain used to escape to the cron
   // route's catch — PAST shadow recording — so the 13:24 SPX 7270C fire vanished with
   // no order, no shadow row, no reason. An exception in the entry path is an incident
   // (the rh lane has paged on this since 8/11); now it records like any skip AND pages.
-  const result = await evaluateAutoEntry(snapshot, underlying).catch(async (error: unknown) => {
+  const result = await evaluateAutoEntry(snapshot, underlying, options).catch(async (error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
     const { data: owner } = await createAdminClient().from("profiles").select("id").limit(1).maybeSingle();
     if (owner && snapshot?.signal && ["enter_call", "enter_put"].includes(snapshot.signal.action)) await createAlert({
@@ -92,7 +96,7 @@ export async function runAutoEntry(snapshot: CommandCenter | null, underlying: s
   return result;
 }
 
-async function evaluateAutoEntry(snapshot: CommandCenter | null, underlying: string): Promise<{ entered: string | null; skipped?: string }> {
+async function evaluateAutoEntry(snapshot: CommandCenter | null, underlying: string, options?: { armDeadline?: number }): Promise<{ entered: string | null; skipped?: string }> {
   // FULL-WATCHLIST SPEC (user call, 2026-11-23, reversing the 11-19 SPX-only rule for
   // PAPER only): "trade all the stocks in my watchlist — $500 max per ticker, 5
   // tickers a day." Which names may trade is config now (settings.allowedUnderlyings
@@ -211,8 +215,10 @@ async function evaluateAutoEntry(snapshot: CommandCenter | null, underlying: str
   const { data: convexityRows } = await admin.from("paper_trade_orders").select("contract_ticker").eq("action", "buy_to_open").eq("risk_snapshot->>strategy", "convexity-swarm").gte("created_at", new Date(Date.now() - 14 * 86_400_000).toISOString());
   const convexityTickers = new Set((convexityRows ?? []).map(row => String(row.contract_ticker)));
   // Outside-budget explore positions do not occupy the budget's concurrency slots either.
-  const { data: outsideRows } = await admin.from("paper_trade_orders").select("contract_ticker").eq("action", "buy_to_open").eq("risk_snapshot->>outsideBudget", "true").gte("created_at", new Date(Date.now() - 14 * 86_400_000).toISOString());
-  const outsideTickers = new Set((outsideRows ?? []).map(row => String(row.contract_ticker)));
+  // The NEWEST journal row per ticker decides (2026-11-29): a contract bought yesterday as an
+  // outside-budget test trade can be today's counted main trade, and must not be hidden.
+  const { data: recentBuys } = await admin.from("paper_trade_orders").select("contract_ticker,risk_snapshot").eq("action", "buy_to_open").neq("status", "rejected").gte("created_at", new Date(Date.now() - 14 * 86_400_000).toISOString()).order("created_at", { ascending: false }).limit(2000);
+  const outsideTickers = latestOutsideBudgetTickers(recentBuys ?? []);
   const sleevePositions = trading.positions.filter(position => isIndexOcc(String(position.symbol)) === isIndex && !convexityTickers.has(`O:${position.symbol}`) && !outsideTickers.has(`O:${position.symbol}`));
   const sleeveTradesToday = isIndex ? tradesToday.index : tradesToday.equity;
   // ONE ENTRY PER NAME PER SIDE PER DAY (2026-11-24, after NVDA fired twice in 5
@@ -279,7 +285,9 @@ async function evaluateAutoEntry(snapshot: CommandCenter | null, underlying: str
   const quantity = computePositionSize({ ask: contract.ask, equity: Number(trading.account.equity), optionsBuyingPower: Number(trading.account.options_buying_power), settings: sleeveSettings });
   // "An order is already open" is account-wide; in explore mode several names can fire in
   // the same minute, so only a pending order on THIS name blocks.
-  const gateOrders = exploreAll ? trading.orders.filter(order => order.symbol.startsWith(underlying) && /\d/.test(order.symbol.charAt(underlying.length))) : trading.orders;
+  // A working 0.30-delta test order never vetoes a main entry (it is outside the budget).
+  const mainOrders = trading.orders.filter(order => !String(order.client_order_id ?? "").startsWith(DELTA_ARM_ORDER_PREFIX));
+  const gateOrders = exploreAll ? mainOrders.filter(order => order.symbol.startsWith(underlying) && /\d/.test(order.symbol.charAt(underlying.length))) : mainOrders;
   const calendar = await getMarketCalendar();
   // One risk check for any candidate contract (the next-expiry swap below re-runs it).
   const checkRisk = (candidate: ScanContract, size: number, sessionDte = false) => {
@@ -393,6 +401,7 @@ async function evaluateAutoEntry(snapshot: CommandCenter | null, underlying: str
   // <= $2.00, same side and expiry. Its failure never voids the primary entry.
   // SPX-only (2026-11-23): on watch names the kicker would stack past the user's
   // $500-per-ticker spec; the index PAIR keeps its original design.
+  let kickerTicker: string | null = null;
   if (underlying === "SPX") try {
     // NOT gated on `eligible`: the quality screens (10% spread cap especially) are
     // built for the primary leg and structurally reject every sub-$2 contract — a
@@ -400,11 +409,13 @@ async function evaluateAutoEntry(snapshot: CommandCenter | null, underlying: str
     // market with real volume; the ticket price caps the risk.
     const lottery = (snapshot?.contracts ?? [])
       .filter(candidate => candidate.side === sameDayPick.side && candidate.expirationDate === sameDayPick.expirationDate
-        && candidate.ticker !== sameDayPick.ticker && candidate.ask > 0 && candidate.ask <= 2 && candidate.bid > 0 && candidate.volume >= 50)
+        && candidate.ticker !== sameDayPick.ticker && candidate.ticker !== contract.ticker
+        && candidate.ask > 0 && candidate.ask <= 2 && candidate.bid > 0 && candidate.volume >= 50)
       .sort((a, b) => Math.abs(b.delta ?? 0) - Math.abs(a.delta ?? 0))[0];
     if (lottery) {
       const lotteryLimit = Math.max(0.01, Number(lottery.midpoint.toFixed(2)));
       const lotteryOrder = await submitPaperOptionOrder({ symbol: lottery.ticker, limitPrice: lotteryLimit, clientOrderId: `velocity-auto-lot-${signal.id}`.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48), quantity: 1 });
+      kickerTicker = lottery.ticker;
       // signal_id stays null: buy_to_open is unique per signal_id and the primary owns it
       // (the kicker's journal used to be rejected silently). Context via sourceSignalId.
       await admin.from("paper_trade_orders").insert({
@@ -421,6 +432,17 @@ async function evaluateAutoEntry(snapshot: CommandCenter | null, underlying: str
       }).catch(() => undefined);
     }
   } catch (kickerError) { console.error("convex kicker failed", kickerError instanceof Error ? kickerError.message : kickerError); }
+  // SPX 0.30-DELTA ARM (paper test, 2026-11-29; rules and the fixed judging rule are in
+  // delta-arm.ts). LAST: after the main trade, its twin and the kicker are ordered and
+  // journaled, so it can never delay, void or collide with them; its data reads are capped
+  // at 8 s in total so a slow chain cannot eat the tick. One contract, no dollar cap,
+  // outside the budget.
+  if (underlying === "SPX" && signal.setup !== "scalp_reclaim") {
+    await runDeltaArm({ owner: String(owner.id), signalId: signal.id, setup: signal.setup, underlying, side: signal.action === "enter_call" ? "call" : "put",
+      control: contract, buyingPower: Number(trading.account.options_buying_power), entryContext, deadline: options?.armDeadline ?? Date.now() + 20_000,
+      unavailable: new Set([contract.ticker, sameDayPick.ticker, ...(kickerTicker ? [kickerTicker] : []), ...trading.positions.map(position => `O:${position.symbol}`), ...trading.orders.map(order => `O:${order.symbol}`)]),
+    }).catch(error => { console.error("delta arm failed", error); return null; });
+  }
   return { entered: contract.ticker };
 }
 
@@ -463,6 +485,171 @@ async function nextExpiryCandidates(snapshot: CommandCenter | null, primary: Sca
 }
 
 // Places and journals the same-day twin. Never blocks or undoes the primary; a failure pages.
+const DELTA_ARM_ORDER_PREFIX = "velocity-d30-";
+const DELTA_ARM_READ_BUDGET_MS = 8_000;
+const DELTA_ARM_ORDER_RESERVE_MS = 7_000;
+const DELTA_ARM_OVERRUN_MS = 6_000;
+const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+// SPX 0.30-delta arm: pick on the FULL chain of the earliest weekly expiry 1-2 sessions
+// out (delta-arm.ts), then buy one contract. Returns the ticker bought, or null. Tagged
+// dteTest.arm "next-expiry" so the worker gives it the same same-day exits as the main
+// trade (stops, trails, flat by 15:10), and outsideBudget so it never takes the index
+// sleeve's slot or daily count.
+async function runDeltaArm(input: { owner: string; signalId: string; setup: string; underlying: string; side: "call" | "put"; control: ScanContract; buyingPower: number;
+  unavailable: ReadonlySet<string>; entryContext: { earnings: unknown; flow: unknown }; deadline: number }): Promise<string | null> {
+  const short = (ticker: string) => ticker.replace("O:", "");
+  // HARD STOP: every network step below is raced against a clock, so the arm returns by
+  // the deadline plus this margin whatever a slow broker or database does (Codex 11/29).
+  const hardStop = input.deadline + DELTA_ARM_OVERRUN_MS;
+  const left = () => hardStop - Date.now();
+  const within = <T>(work: PromiseLike<T>, capMs: number): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("timed out")), Math.max(0, Math.min(capMs, left()))); });
+    return Promise.race([Promise.resolve(work), timeout]).finally(() => clearTimeout(timer));
+  };
+  const say = (alert: Parameters<typeof createAlert>[0]) => within(createAlert(alert), 1_500).catch(() => undefined);
+  const skip = async (reason: string) => {
+    // A skip is said out loud and kept (alerts, kind delta_arm_skipped), so an arm that
+    // never trades cannot pass for a quiet day.
+    await say({ userId: input.owner, signalId: input.signalId, eventKey: ("delta-arm-skip-" + input.signalId).slice(0, 120), severity: "info",
+      title: "SPX 0.30-delta test: no trade on this signal",
+      body: "The test trade beside the main SPX buy (" + short(input.control.ticker) + ") was skipped: " + reason + ". The main trade is unaffected. Paper only.",
+      metadata: { kind: "delta_arm_skipped", reason, controlTicker: input.control.ticker, sourceSignalId: input.signalId } });
+    return null;
+  };
+  // TIME: everything here must finish by input.deadline. The order and its record need a
+  // reserve (submit, journal, and in the worst case cancel + confirm), so the chain reads
+  // only get what is left above that reserve, and the arm does not start without it.
+  if (input.deadline - Date.now() < DELTA_ARM_ORDER_RESERVE_MS + 2_000) return skip("not enough time left in this minute's run");
+  // Earliest weekly expiry 1-2 sessions out: the next session's chain, else the one after.
+  const calendar = await getMarketCalendar();
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York" }).format(new Date());
+  const first = calendar.nextSession(today); const second = first ? calendar.nextSession(first) : null;
+  let plan: DeltaArmPick<Awaited<ReturnType<typeof alpacaChainRows>>[number]> | null = null; let sessionsOut = 0;
+  const readDeadline = Math.min(Date.now() + DELTA_ARM_READ_BUDGET_MS, input.deadline - DELTA_ARM_ORDER_RESERVE_MS);
+  for (const [index, date] of [first, second].entries()) {
+    if (!date) continue;
+    const calendarDte = Math.round((Date.parse(`${date}T12:00:00Z`) - Date.parse(`${today}T12:00:00Z`)) / 86_400_000);
+    let rows: Awaited<ReturnType<typeof alpacaChainRows>>;
+    try {
+      // COMPLETE chain or nothing (strict), inside what is left of the read budget.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("chain read ran out of time")), Math.max(0, readDeadline - Date.now())); });
+      try { rows = await Promise.race([alpacaChainRows("SPX", date, calendarDte, { strict: true }), timeout]); } finally { clearTimeout(timer); }
+    } catch (error) {
+      // A failed read proves nothing about whether this expiry lists a weekly, so the arm
+      // skips — it never moves on to a later expiry on uncertainty (Codex review 11/29).
+      return skip("the SPX chain for " + date + " could not be read completely (" + (error instanceof Error ? error.message : String(error)).slice(0, 120) + ")");
+    }
+    const weekly = rows.filter(row => SPXW_TICKER.test(row.ticker));
+    if (!weekly.length) continue; // read fine, and no weekly is listed for that session
+    plan = pickDeltaArm({ rows: weekly, side: input.side, now: Date.now(), unavailable: input.unavailable }); sessionsOut = index + 1;
+    break; // the EARLIEST listed expiry decides; never hunt a later one for a better delta
+  }
+  if (!plan) return skip("no weekly SPX chain 1-2 sessions out");
+  if (!plan.ok) return skip(plan.reason);
+  const { contract: arm, absDelta, pctFromSpot, quoteAgeSec, spot } = plan;
+  if (input.deadline - Date.now() < DELTA_ARM_ORDER_RESERVE_MS) return skip("the chain read left too little time to place and record the order safely");
+  if (arm.ask * 100 > input.buyingPower) return skip("not enough options buying power for one contract (about $" + (arm.ask * 100).toFixed(0) + ")");
+  const admin = createAdminClient();
+  const limit = Math.max(0.01, Number(((arm.bid + arm.ask) / 2).toFixed(2)));
+  const clientOrderId = (DELTA_ARM_ORDER_PREFIX + input.signalId).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
+  const terminalUnfilled = (state: { status: string; filled_qty?: string | null }) => ["canceled", "expired", "rejected"].includes(state.status) && !(Number(state.filled_qty) > 0);
+  const notPlaced = async (why: string) => {
+    await say({ userId: input.owner, eventKey: ("delta-arm-failed-" + input.signalId).slice(0, 120), severity: "warning",
+      title: "SPX 0.30-delta test trade not placed",
+      body: "The test trade beside the main SPX buy was not placed: " + why.slice(0, 200) + ". The main trade is unaffected. Paper only.",
+      metadata: { kind: "delta_arm_failed", contractTicker: arm.ticker, clientOrderId, error: why.slice(0, 300), sourceSignalId: input.signalId } });
+    return null;
+  };
+  // Nothing is known to be open, but it cannot be ruled out: page, and report the ticker as possibly held.
+  const uncertain = async (kind: string, what: string) => {
+    await say({ userId: input.owner, eventKey: ("delta-arm-" + kind + "-" + input.signalId).slice(0, 120), severity: "critical",
+      title: "SPX 0.30-delta test trade needs a look: " + short(arm.ticker),
+      body: what + " If it is open, it is open WITHOUT its same-day exit rules: check the paper account for " + short(arm.ticker) + " and close it by hand if it is there. The main trade is unaffected. Paper only.",
+      metadata: { kind: "delta_arm_" + kind, contractTicker: arm.ticker, clientOrderId, sourceSignalId: input.signalId } });
+    return arm.ticker;
+  };
+  let order: Awaited<ReturnType<typeof submitPaperOptionOrder>>;
+  try {
+    order = await within(submitPaperOptionOrder({ symbol: arm.ticker, limitPrice: limit, quantity: 1, clientOrderId }), 4_000);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    // The broker answered with a refusal (4xx): nothing was created.
+    if (error instanceof AlpacaHttpError && error.status >= 400 && error.status < 500) return notPlaced("the broker refused it: " + message);
+    // Anything else (network failure, our own time limit, a 5xx) is AMBIGUOUS: the order
+    // may have been accepted, or may still be on its way. Ask by our own order id; only a
+    // found order settles it — "not found" after an ambiguous failure proves nothing.
+    const found = await within(findPaperOrderByClientId(clientOrderId), 3_000).catch(() => null);
+    if (!found) return uncertain("unknown", "Sending the test order failed (" + message.slice(0, 120) + ") and the broker does not show it yet, so it may or may not have gone in.");
+    order = found;
+  }
+  // An order that is already dead (rejected, cancelled, expired, nothing filled) is not a trade.
+  if (terminalUnfilled(order)) return notPlaced("the broker shows the order as " + order.status);
+  // signal_id stays null (one buy_to_open per signal_id; the main trade owns it); the
+  // worker reads sourceSignalId for the market context.
+  const journalRow = {
+    user_id: input.owner, signal_id: null, alpaca_order_id: order.id, client_order_id: order.client_order_id,
+    action: "buy_to_open", underlying: input.underlying, contract_ticker: arm.ticker,
+    quantity: 1, order_type: "limit", limit_price: limit, max_debit: limit * 100, status: order.status,
+    risk_snapshot: { autonomous: true, strategy: input.setup, sourceSignalId: input.signalId, outsideBudget: true, budgetReason: "SPX 0.30-delta test arm",
+      entryContext: { earnings: input.entryContext.earnings, costGate: costGate(spreadPctOf(arm.bid, arm.ask)), flow: input.entryContext.flow },
+      dteTest: { arm: "next-expiry", role: "delta-arm", pairedWith: input.control.ticker, sessionsOut },
+      deltaArm: { rule: "nearest-delta", targetDelta: DELTA_ARM.target, absDelta, impliedVolatility: arm.impliedVolatility, pctFromSpot, spot, strike: arm.strike,
+        sessionsOut, quoteAgeSec, controlTicker: input.control.ticker, controlAbsDelta: input.control.delta == null ? null : Number(Math.abs(input.control.delta).toFixed(3)) } },
+    broker_response: order,
+    decision_bid: arm.bid, decision_ask: arm.ask, decision_quote_at: arm.quoteUpdatedAt ? new Date(arm.quoteUpdatedAt).toISOString() : null,
+  };
+  // The journal row is what gives this position its same-day exits: without it the worker
+  // adopts the fill untagged (a Friday->Monday contract would be left to RIDE). So the
+  // write is retried; "saved" needs proof (a clean insert, or the row found after a
+  // duplicate-key refusal — an earlier attempt can land with only its reply lost).
+  let record: "saved" | "failed" | "unknown" = "failed"; let recordError = "";
+  for (let attempt = 0; attempt < 3 && left() > 4_000; attempt++) {
+    if (attempt) await wait(300);
+    const outcome = await within(admin.from("paper_trade_orders").insert(journalRow), 1_500).then(result => result.error, (error: unknown) => ({ code: "timeout", message: error instanceof Error ? error.message : String(error) }));
+    if (!outcome) { record = "saved"; break; }
+    recordError = outcome.message; record = outcome.code === "timeout" ? "unknown" : "failed";
+    if (outcome.code === "23505" || outcome.code === "timeout") {
+      const check = await within(admin.from("paper_trade_orders").select("id").eq("alpaca_order_id", order.id).limit(1).maybeSingle(), 1_500).catch(() => null);
+      if (check && !check.error && check.data) { record = "saved"; break; }
+      if (!check || check.error) record = "unknown"; // could not look: not proven either way
+    }
+  }
+  if (record !== "saved") {
+    // No proven record: cancel to be safe. A cancel request being ACCEPTED is not the order
+    // being cancelled (it can sit in pending_cancel and still fill); only a terminal,
+    // unfilled state counts.
+    let cancelled = false;
+    if (left() > 1_500 && await within(cancelPaperOrder(order.id), 2_000).then(() => true, () => false)) {
+      while (!cancelled && left() > 1_800) {
+        await wait(500);
+        const state = await within(getPaperOrder(order.id), 1_000).catch(() => null);
+        if (state && terminalUnfilled(state)) cancelled = true;
+        else if (state && (state.status === "filled" || Number(state.filled_qty) > 0)) break;
+      }
+    }
+    console.error("delta arm journal not proven", { record, recordError, cancelled });
+    const why = record === "unknown" ? "its record could not be confirmed (" + recordError.slice(0, 120) + ")" : "its record would not save (" + recordError.slice(0, 120) + ")";
+    if (cancelled) {
+      await say({ userId: input.owner, eventKey: ("delta-arm-unjournaled-" + input.signalId).slice(0, 120), severity: "warning",
+        title: "SPX 0.30-delta test trade cancelled",
+        body: "The test order for " + short(arm.ticker) + " was sent but " + why + ", so it was cancelled to be safe and the cancel is confirmed: nothing is open. The main trade is unaffected. Paper only.",
+        metadata: { kind: "delta_arm_unjournaled", contractTicker: arm.ticker, orderId: order.id, cancelled: true, record, error: recordError.slice(0, 300) } });
+      return null;
+    }
+    return uncertain("unjournaled", "The test order for " + short(arm.ticker) + " was sent but " + why + ", and its cancel could not be confirmed — it may have filled.");
+  }
+  await say({
+    userId: input.owner, signalId: input.signalId, eventKey: "paper-entry-" + order.id, severity: "success",
+    title: "SPX 0.30-DELTA TEST: also bought 1 x " + short(arm.ticker),
+    body: "Same signal as the main SPX buy (" + short(input.control.ticker) + "): one contract expiring " + arm.expirationDate + " (" + sessionsOut + " trading session" + (sessionsOut === 1 ? "" : "s") + " out), strike " + arm.strike + ", " + pctFromSpot.toFixed(2) + "% from the index, delta " + absDelta.toFixed(2) + ", at a $" + limit.toFixed(2) + " limit (about $" + (limit * 100).toFixed(0) + "). Same exit rules as the main trade. Outside the budget. Paper only.",
+    metadata: { kind: "delta_arm", orderId: order.id, contractTicker: arm.ticker, pairedWith: input.control.ticker, quantity: 1, limitPrice: limit, absDelta, pctFromSpot },
+  });
+  return arm.ticker;
+}
+
 async function placeTestTwin(input: { owner: string; signalId: string; setup: string; underlying: string; primary: ScanContract; twin: ScanContract; twinQuantity: number; sessionsOut: number }): Promise<void> {
   const admin = createAdminClient();
   const { twin, primary } = input;
