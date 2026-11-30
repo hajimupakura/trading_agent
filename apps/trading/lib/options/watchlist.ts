@@ -57,7 +57,10 @@ export async function refreshWatchSnapshot(symbol: WatchUnderlying, options?: { 
   // Cap per expiration session actually present (Fridays fetch Fri/Mon/Tue, dte 0/3/4).
   const shortDtes = [...new Set(shortContracts.map(contract => contract.dte))].sort((a, b) => a - b).slice(0, 3);
   const contractsByDte = shortDtes.flatMap(dte => shortContracts.filter(contract => contract.dte === dte).slice(0,40));
-  const contracts = [...contractsByDte, ...longContracts];
+  // The near scan's nearest-expiry fallback (2026-11-30) can land on an expiry the long
+  // scan also fetched (e.g. one 5-7 days out); keep one copy of each contract.
+  const shortTickers = new Set(contractsByDte.map(contract => contract.ticker));
+  const contracts = [...contractsByDte, ...longContracts.filter(contract => !shortTickers.has(contract.ticker))];
   const spotPrice = market?.displayPrice ?? contracts.find(contract => contract.underlyingPrice != null)?.underlyingPrice ?? null;
   const errors = [marketResult, shortResult, longResult].flatMap(result => result.status === "rejected" ? [String(result.reason)] : []);
   await scanUnusualFlow(symbol, shortContracts).catch(error => console.error("flow scan failed", error));
@@ -66,7 +69,9 @@ export async function refreshWatchSnapshot(symbol: WatchUnderlying, options?: { 
   const signal = market ? generateSignal(market, strictContracts, { deltaTarget:DEFAULT_RISK_SETTINGS.deltaTarget, minDte:0, trendDayEnabled:DEFAULT_RISK_SETTINGS.trendDayEntriesEnabled }) : null;
   // Swarm-only trigger: only when the scan SUCCEEDED and found no contract at all in
   // the next three sessions (a failed scan is an outage, not a missing expiry). The
-  // day-trade lanes read `signal` and never see this.
+  // day-trade lanes read `signal` and never see this. Since 2026-11-30 the near scan
+  // falls back to the nearest listed expiry within 14 days, so this now covers only
+  // names with nothing listed that close (or a failed fallback listing).
   const noNearExpiry = shortResult.status === "fulfilled" && shortContracts.length === 0;
   const direction = market && noNearExpiry ? generateDirectionSignal(market, { trendDayEnabled:DEFAULT_RISK_SETTINGS.trendDayEntriesEnabled }) : null;
   const swarmSignal = direction && ["enter_call","enter_put"].includes(direction.action) ? direction : null;

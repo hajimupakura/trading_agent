@@ -3,6 +3,7 @@ import { STOCK_FEED } from "@/lib/alpaca/data-plan";
 import { calculateTechnicals } from "./indicators";
 import { rankContracts } from "./ranker";
 import { getSampledSpxBars } from "./spx-bars";
+import { nearestExpiryAfter } from "./session-dte";
 import type { Bar, Contract, LongHorizon, MarketState, Side, Underlying } from "./types";
 import { LONG_HORIZONS } from "./types";
 import type { RiskSettings } from "@/lib/settings/config";
@@ -452,6 +453,19 @@ export async function getOptionChain(underlying: Underlying,settings:RiskSetting
     sessions.push({ expiration: candidate, dte: offset });
   }
   const buckets = await Promise.all(sessions.map(({ expiration, dte }) => alpacaChainRows(underlying, expiration, dte)));
-  const raw=buckets.flat();
+  let raw=buckets.flat();
+  // Nearest-expiry fallback (2026-11-30, see nearestExpiryAfter): the three sessions
+  // ANSWERED and list nothing (a failed fetch throws above and never reaches here), so
+  // fetch the nearest listed expiry after them. The ranker still screens it, and every
+  // lane's own DTE limit still applies. A listing failure keeps the old empty result,
+  // logged loudly: it must never be mistaken for "this name lists nothing nearby".
+  if (!raw.length && sessions.length) {
+    try {
+      const next = nearestExpiryAfter(await listedExpirations(underlying, null), sessions[sessions.length - 1]!.expiration, today);
+      if (next) raw = await alpacaChainRows(underlying, next.expiration, next.dte);
+    } catch (error) {
+      console.error("Nearest-expiry fallback failed", underlying, String(error).slice(0, 200));
+    }
+  }
   return rankContracts(raw,settings,{monitorOnly:options?.monitorOnly});
 }
