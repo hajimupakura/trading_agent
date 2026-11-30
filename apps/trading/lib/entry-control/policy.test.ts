@@ -24,7 +24,9 @@ describe("owner entry control", () => {
 describe("paper pace classification", () => {
   it("counts only budget equity primaries", () => {
     expect(countedEquityEntry({ underlying: "NVDA", risk_snapshot: { strategy: "trend_continuation" } })).toBe(true);
-    for (const risk of [{ outsideBudget: true }, { strategy: "convexity-swarm" }, { strategy: "opening_range-kicker" }, { dteTest: { role: "twin" } }]) expect(countedEquityEntry({ underlying: "NVDA", risk_snapshot: risk })).toBe(false);
+    // Explore (outside-budget) primaries count since 2026-11-30.
+    expect(countedEquityEntry({ underlying: "NVDA", risk_snapshot: { outsideBudget: true, budgetReason: "cooldown after a same-side stop-out" } })).toBe(true);
+    for (const risk of [{ strategy: "convexity-swarm" }, { strategy: "opening_range-kicker" }, { dteTest: { role: "twin" } }]) expect(countedEquityEntry({ underlying: "NVDA", risk_snapshot: risk })).toBe(false);
     for (const underlying of ["SPX", "SPY"]) expect(countedEquityEntry({ underlying })).toBe(false);
   });
   it("permits two and tags the next with the exact observed count", () => {

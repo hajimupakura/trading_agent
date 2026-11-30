@@ -97,23 +97,32 @@ describe("owner paper control and pacing", () => {
     m.block.mockResolvedValue("entries paused by owner");
     expect((await runAutoEntry(snap(), "TSLA")).skipped).toContain("paused"); expect(m.submit).not.toHaveBeenCalled();
   });
-  it("explore trades over pace and records the exact outside-budget reason", async () => {
+  it("explore mode still skips over pace (owner call 2026-11-30) and shadow tracks it", async () => {
     m.paceRows = [counted, counted]; m.control = { paper_explore_all: true };
-    expect((await runAutoEntry(snap(), "TSLA")).entered).toBeTruthy();
-    expect(m.inserts[0].risk_snapshot).toMatchObject({ outsideBudget: true, budgetReason: "over pace: 2 entries in the last 20 minutes" });
-    expect(m.reserve).not.toHaveBeenCalled();
+    expect((await runAutoEntry(snap(), "TSLA")).skipped).toContain("over pace: 2");
+    expect(m.submit).not.toHaveBeenCalled(); expect(m.reserve).not.toHaveBeenCalled(); expect(m.shadow).toHaveBeenCalledOnce();
+  });
+  it("an explore entry counts toward the pace", async () => {
+    m.paceRows = [counted, { underlying: "GOOGL", risk_snapshot: { strategy: "opening_drive", outsideBudget: true, budgetReason: "cooldown after a same-side stop-out" } }];
+    m.control = { paper_explore_all: true };
+    expect((await runAutoEntry(snap(), "TSLA")).skipped).toContain("over pace: 2"); expect(m.submit).not.toHaveBeenCalled();
   });
   it("non-explore skips over pace and shadow tracks it", async () => {
     m.paceRows = [counted, counted];
     expect((await runAutoEntry(snap(), "TSLA")).skipped).toContain("over pace: 2"); expect(m.submit).not.toHaveBeenCalled(); expect(m.shadow).toHaveBeenCalledOnce();
   });
-  it("does not count outside-budget, twins, kickers, swarms or indexes", async () => {
-    m.paceRows = [counted, ...[{ outsideBudget: true }, { strategy: "convexity-swarm" }, { strategy: "opening_range-kicker" }, { dteTest: { role: "twin" } }].map(risk_snapshot => ({ underlying: "NVDA", risk_snapshot })), { underlying: "SPX" }];
+  it("does not count twins, kickers, swarms or indexes", async () => {
+    m.paceRows = [counted, ...[{ outsideBudget: true, dteTest: { role: "twin" } }, { strategy: "convexity-swarm" }, { strategy: "opening_range-kicker" }, { dteTest: { role: "twin" } }].map(risk_snapshot => ({ underlying: "NVDA", risk_snapshot })), { underlying: "SPX", risk_snapshot: { outsideBudget: true } }];
     expect((await runAutoEntry(snap(), "TSLA")).entered).toBeTruthy(); expect(m.reserve).toHaveBeenCalledOnce();
   });
-  it("handles a concurrently reserved last slot by tagging in explore", async () => {
+  it("a concurrently reserved last slot skips, explore included", async () => {
     m.control = { paper_explore_all: true }; m.reserve.mockResolvedValue({ data: { allowed: false, count: 2 }, error: null });
-    expect((await runAutoEntry(snap(), "TSLA")).entered).toBeTruthy(); expect(m.inserts[0].risk_snapshot).toMatchObject({ outsideBudget: true, budgetReason: "over pace: 2 entries in the last 20 minutes" });
+    expect((await runAutoEntry(snap(), "TSLA")).skipped).toContain("over pace: 2"); expect(m.submit).not.toHaveBeenCalled();
+  });
+  it("an outside-budget explore entry reserves a pace slot before submitting", async () => {
+    m.control = { paper_explore_all: true }; m.settings.mockResolvedValue({ autoEntriesEnabled: true, paperTradingEnabled: true, maxTradesPerDay: 0, maxSpreadPct: 20, minContractVolume: 50, allowedDte: [0, 1, 2] });
+    expect((await runAutoEntry(snap(), "TSLA")).entered).toBeTruthy();
+    expect(m.reserve).toHaveBeenCalledOnce(); expect(m.inserts[0].risk_snapshot).toMatchObject({ outsideBudget: true });
   });
   it("fails closed on missing pace RPC or journal read error", async () => {
     m.reserve.mockResolvedValue({ data: null, error: { message: "missing migration" } }); expect((await runAutoEntry(snap(), "TSLA")).skipped).toContain("reservation unavailable"); expect(m.submit).not.toHaveBeenCalled();

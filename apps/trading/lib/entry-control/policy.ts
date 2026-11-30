@@ -30,9 +30,11 @@ export function parseControlCommand(text: string): { action: "start" | "pause" |
   const minute = Number(start[1]) * 60 + Number(start[2]);
   return minute >= 570 && minute <= 930 ? { action: "start", minute } : null;
 }
+// Explore (outside-budget) primary entries count too (owner call 2026-11-30). The other
+// outside-budget rows — twins, kickers, swarm, the SPX delta arm — stay outside the pace.
 export function countedEquityEntry(row: { underlying?: unknown; risk_snapshot?: unknown }): boolean {
-  const risk = row.risk_snapshot as { outsideBudget?: boolean; strategy?: string; dteTest?: { role?: string } } | null;
-  return !["SPX", "SPY"].includes(String(row.underlying)) && risk?.outsideBudget !== true
+  const risk = row.risk_snapshot as { strategy?: string; dteTest?: { role?: string } } | null;
+  return !["SPX", "SPY"].includes(String(row.underlying))
     && risk?.strategy !== "convexity-swarm" && !String(risk?.strategy ?? "").endsWith("-kicker") && risk?.dteTest?.role !== "twin";
 }
 export function paperPaceReason(count: number): string | null {

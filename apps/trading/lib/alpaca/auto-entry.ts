@@ -146,11 +146,10 @@ async function evaluateAutoEntry(snapshot: CommandCenter | null, underlying: str
       .eq("user_id", owner.id).eq("action", "buy_to_open").neq("status", "rejected")
       .gt("created_at", new Date(Date.now() - ENTRY_POLICY.paperWindowMinutes * 60_000).toISOString());
     if (paceError) return { entered: null, skipped: "paper pace data unavailable" };
+    // 2026-11-30 owner call: the pace is a hard limit, explore mode included — explore
+    // entries count toward it and cannot pass it. The skipped fire is shadow-recorded.
     const reason = paperPaceReason((paceRows ?? []).filter(countedEquityEntry).length);
-    if (reason) {
-      if (!exploreAll) return { entered: null, skipped: reason };
-      budgetReason = reason;
-    }
+    if (reason) return { entered: null, skipped: reason };
   }
   // Select the control row without naming the optional column: old databases
   // must still return kill_switch and paper_explore_all before migration.
@@ -385,17 +384,14 @@ async function evaluateAutoEntry(snapshot: CommandCenter | null, underlying: str
   // 2026-11-30: reserve the counted slot atomically immediately before submitting.
   // Include other in-flight reservations so overlapping cron ticks cannot both take
   // the last slot. Unknown submit outcomes keep their reservation for the window.
-  if (!isIndex && budgetReason == null) {
+  // Every primary equity entry reserves a slot, explore entries included (2026-11-30).
+  if (!isIndex) {
     const { data: pace, error: paceError } = await admin.rpc("reserve_paper_entry", {
       p_user: String(owner.id), p_client: clientOrderId, p_window: ENTRY_POLICY.paperWindowMinutes, p_max: ENTRY_POLICY.paperMaxEntries,
     });
     if (paceError || !pace) return { entered: null, skipped: "paper pace reservation unavailable" };
     if (pace.duplicate) return { entered: null, skipped: "signal already traded" };
-    if (!pace.allowed) {
-      const reason = paperPaceReason(Number(pace.count)) ?? "paper pace unavailable";
-      if (!exploreAll) return { entered: null, skipped: reason };
-      budgetReason = reason;
-    }
+    if (!pace.allowed) return { entered: null, skipped: paperPaceReason(Number(pace.count)) ?? "paper pace unavailable" };
   }
   // Re-read at placement time: slow context lookup must not slip through a pause.
   const finalBlock = await autonomousEntryBlock(signal.generatedAt);
