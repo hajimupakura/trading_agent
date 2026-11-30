@@ -26,6 +26,7 @@ import { runSpxMorningCard } from "@/lib/options/morning-card";
 import { runOvernightWatch } from "@/lib/options/overnight-watch";
 import { runFastTriggers } from "@/lib/options/fast-triggers";
 import { runRobinhoodAutoEntry } from "@/lib/brokers/robinhood-auto-entry";
+import { runTelegramCardsStep } from "@/lib/telegram-bot/cards-step";
 import type { CommandCenter } from "@/lib/options/types";
 
 export const maxDuration = 60;
@@ -96,6 +97,9 @@ export async function GET(request: Request) {
     ...watchGroup.map((symbol, index) => { const result = results[index + 2]; return { underlying: symbol, snapshot: result?.status === "fulfilled" ? (result.value as CommandCenter) : null }; }),
     ...fastHits,
   ];
+  // 2026-11-30 owner call: compare recorded fires only AFTER every scan/fast trigger.
+  // Expiry is real state, not just refusal text; neither step places any order.
+  await tick.run("tg-cards", () => runTelegramCardsStep(tickStartedAt));
   let autoEntry: { entered: string | null; skipped?: string } = { entered: null };
   await tick.run("auto-entry", async () => {
     for (const candidate of autoCandidates) {
@@ -131,7 +135,8 @@ export async function GET(request: Request) {
   // Telegram fill feedback: 🎯 when a bot buy's position appears, ⏳ after 10 unfilled minutes.
   await tick.run("tg-fills", async () => {
     const { notifyTelegramFills } = await import("@/lib/telegram-bot/fills");
-    await notifyTelegramFills().catch(error => console.error("tg fill notify failed", error));
+    // Broker reconciliation inside is bounded: at most ~10 s and never past 44 s into the tick.
+    await notifyTelegramFills(Math.min(Date.now() + 10_000, tickStartedAt + 44_000)).catch(error => console.error("tg fill notify failed", error));
   });
   // Dip companion for manual-exit positions: shouts at 25%/50% off session peak, never sells.
   await tick.run("tg-dips", async () => {

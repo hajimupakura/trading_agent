@@ -102,7 +102,44 @@ export async function reviewAndPlaceOptionOrder(userId: string, input: {
     quantity: String(Math.max(1, Math.floor(input.quantity))),
     type: "limit", price: input.limitPrice.toFixed(2), time_in_force: "gfd",
   };
-  const review = parseToolData(await callRobinhoodTool(userId, "review_option_order", { ...common, chain_symbol: input.chainSymbol, underlying_type: input.underlyingType }));
-  const order = parseToolData(await callRobinhoodTool(userId, "place_option_order", { ...common, ref_id: input.refId }));
+  // 2026-11-30: say WHICH step failed and whether the broker definitely refused, so a
+  // clean refusal (e.g. not enough buying power) never locks the contract as "unknown".
+  let review: any;
+  try {
+    review = parseToolData(await callRobinhoodTool(userId, "review_option_order", { ...common, chain_symbol: input.chainSymbol, underlying_type: input.underlyingType }));
+  } catch (error) {
+    // review_option_order never places anything: any failure here means no order exists.
+    throw new BrokerOrderError(error instanceof Error ? error.message : String(error), "review", true);
+  }
+  let order: any;
+  try {
+    order = parseToolData(await callRobinhoodTool(userId, "place_option_order", { ...common, ref_id: input.refId }));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new BrokerOrderError(message, "place", isDefiniteRefusal(message));
+  }
   return { review, order };
+}
+
+// The broker ANSWERED and said no: a tool-level error from place_option_order (the
+// server processed the request and refused it) or an HTTP 4xx. Timeouts, 5xx, empty or
+// malformed replies are NOT definite — the order may have been accepted.
+// A tool error that itself reports a timeout / outage / upstream or 5xx failure may
+// have been raised AFTER the broker accepted the order: never definite. 408 likewise.
+// Any bare 408/5xx status code counts ("HTTP 408", "Service returned 503"); a dollar
+// amount like "$500.00" or "1,500" does not.
+const UNCERTAIN_TOOL_ERROR = /time[\s_-]?out|timed[\s_-]?out|deadline|unavailable|temporar|try again|retry|internal|gateway|upstream|network|connection|socket|econn|(?<![$\d.,])\b(408|5\d\d)\b(?![.,]\d)/i;
+export function isDefiniteRefusal(message: string): boolean {
+  if (message.startsWith("Robinhood tool place_option_order failed:")) return !UNCERTAIN_TOOL_ERROR.test(message);
+  return /^Robinhood MCP failed \(4\d\d\)$/.test(message) && message !== "Robinhood MCP failed (408)";
+}
+export class BrokerOrderError extends Error {
+  constructor(message: string, readonly stage: "review" | "place", readonly definite: boolean) { super(message); this.name = "BrokerOrderError"; }
+}
+
+// 2026-11-30: reconciliation is read-only and deliberately treats an absent order
+// as unknown. An order list can lag or be paginated; it cannot authorize a retry.
+export async function reconcileOptionOrder(userId: string, accountNumber: string, refId: string): Promise<any | null> {
+  const raw = parseToolData(await callRobinhoodTool(userId, "get_option_orders", { account_number: accountNumber }));
+  return asList(raw, "orders").find(order => String(order?.ref_id ?? order?.order?.ref_id ?? "") === refId) ?? null;
 }

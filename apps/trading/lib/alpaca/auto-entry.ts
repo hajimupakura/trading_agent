@@ -1,4 +1,6 @@
 import "server-only";
+import { autonomousEntryBlock } from "@/lib/entry-control/server";
+import { ENTRY_POLICY, countedEquityEntry, paperPaceReason } from "@/lib/entry-control/policy";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createAlert } from "@/lib/alerts/server";
 import { AlpacaHttpError, cancelPaperOrder, findPaperOrderByClientId, getPaperOrder, getPaperTradingState, submitPaperOptionOrder } from "./paper";
@@ -110,16 +112,10 @@ async function evaluateAutoEntry(snapshot: CommandCenter | null, underlying: str
   if (!signal || !contract || !["enter_call", "enter_put"].includes(signal.action)) return { entered: null };
   // Freshness: act only on signals generated within the last two minutes.
   if (Date.now() - signal.generatedAt > 120_000) return { entered: null, skipped: "stale signal" };
-  // OPENING HOLD (user call 2026-11-25): no new paper entries before 9:45 ET. History,
-  // with the cutoff chosen on validation months and confirmed on two unseen windows
-  // (7/day cap, on top of the entry gate): Jun-Sep $101k/77% win vs $90k/65% taking
-  // opening fires; Oct-Nov holdout $58k/80% vs $54k/73%. The opening's few monsters
-  // don't pay for the slots its many early stop-outs consume. Skips are shadow-tracked;
-  // names that fire again after 9:45 remain fully eligible.
-  {
-    const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date()).map(part => [part.type, part.value]));
-    if (Number(p.hour) * 60 + Number(p.minute) < 585) return { entered: null, skipped: "opening hold: no new entries before 9:45 ET" };
-  }
+  // 2026-11-30 owner call: daily Telegram start/pause also controls PAPER.
+  // Missing settings fail closed. Human Telegram commands/taps never use this gate.
+  const entryBlock = await autonomousEntryBlock(signal.generatedAt);
+  if (entryBlock) return { entered: null, skipped: entryBlock };
   const admin = createAdminClient();
   const { data: owner } = await admin.from("profiles").select("id").limit(1).maybeSingle();
   if (!owner) return { entered: null };
@@ -129,7 +125,8 @@ async function evaluateAutoEntry(snapshot: CommandCenter | null, underlying: str
   // One order per signal, ever.
   const { data: existing } = await admin.from("paper_trade_orders").select("id").eq("signal_id", signal.id).limit(1).maybeSingle();
   if (existing) return { entered: null, skipped: "signal already traded" };
-  const { data: control } = await admin.from("position_manager_control").select("*").eq("id", true).single();
+  const { data: control, error: controlError } = await admin.from("position_manager_control").select("*").eq("id", true).single();
+  if (controlError || !control) return { entered: null, skipped: "entry control unavailable" };
   if (control?.kill_switch) return { entered: null, skipped: "kill switch" };
   // EXPLORE MODE (user call 2026-11-25: "does it make sense to cap the number of trades
   // on the paper account — we are missing some real bangers"). Paper losses are free and
@@ -144,6 +141,17 @@ async function evaluateAutoEntry(snapshot: CommandCenter | null, underlying: str
   // switch. The index sleeve (SPX/SPY) and real money are untouched.
   const exploreAll = Boolean((control as { paper_explore_all?: boolean } | null)?.paper_explore_all) && !["SPX", "SPY"].includes(underlying);
   let budgetReason: string | null = null;
+  if (!["SPX", "SPY"].includes(underlying)) {
+    const { data: paceRows, error: paceError } = await admin.from("paper_trade_orders").select("underlying,risk_snapshot")
+      .eq("user_id", owner.id).eq("action", "buy_to_open").neq("status", "rejected")
+      .gt("created_at", new Date(Date.now() - ENTRY_POLICY.paperWindowMinutes * 60_000).toISOString());
+    if (paceError) return { entered: null, skipped: "paper pace data unavailable" };
+    const reason = paperPaceReason((paceRows ?? []).filter(countedEquityEntry).length);
+    if (reason) {
+      if (!exploreAll) return { entered: null, skipped: reason };
+      budgetReason = reason;
+    }
+  }
   // Select the control row without naming the optional column: old databases
   // must still return kill_switch and paper_explore_all before migration.
   const gateMode = control?.entry_gate_mode === "enforce" ? "enforce" : "shadow";
@@ -368,14 +376,43 @@ async function evaluateAutoEntry(snapshot: CommandCenter | null, underlying: str
     costGate: costGate(contract.spreadPct, sameDayPick.spreadPct),
     flow: flowSplit(snapshot?.contracts ?? [], signal.action === "enter_call" ? "call" : "put"),
   };
-  const outsideBudget = budgetReason != null;
   const clientOrderId = `velocity-auto-${signal.id}`.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
   const entryLimit = Math.max(0.01, Number(contract.midpoint.toFixed(2)));
   // 1-2 DAY TEST, now inverted (2026-11-28): the next-expiry contract is the primary
   // (dteTest.arm "next-expiry", role "primary" — the worker gives it the SAME-DAY exit
   // rules: 15:10 flat, stops and trails unchanged) and the 0DTE it replaced is bought
   // beside it as the outside-budget twin (arm "same-day", role "twin"), same budget.
-  const order = await submitPaperOptionOrder({ symbol: contract.ticker, limitPrice: entryLimit, clientOrderId, quantity: risk.quantity });
+  // 2026-11-30: reserve the counted slot atomically immediately before submitting.
+  // Include other in-flight reservations so overlapping cron ticks cannot both take
+  // the last slot. Unknown submit outcomes keep their reservation for the window.
+  if (!isIndex && budgetReason == null) {
+    const { data: pace, error: paceError } = await admin.rpc("reserve_paper_entry", {
+      p_user: String(owner.id), p_client: clientOrderId, p_window: ENTRY_POLICY.paperWindowMinutes, p_max: ENTRY_POLICY.paperMaxEntries,
+    });
+    if (paceError || !pace) return { entered: null, skipped: "paper pace reservation unavailable" };
+    if (pace.duplicate) return { entered: null, skipped: "signal already traded" };
+    if (!pace.allowed) {
+      const reason = paperPaceReason(Number(pace.count)) ?? "paper pace unavailable";
+      if (!exploreAll) return { entered: null, skipped: reason };
+      budgetReason = reason;
+    }
+  }
+  // Re-read at placement time: slow context lookup must not slip through a pause.
+  const finalBlock = await autonomousEntryBlock(signal.generatedAt);
+  if (finalBlock) {
+    await admin.from("paper_entry_reservations").delete().eq("client_order_id", clientOrderId);
+    return { entered: null, skipped: finalBlock };
+  }
+  const outsideBudget = budgetReason != null;
+  let order: Awaited<ReturnType<typeof submitPaperOptionOrder>>;
+  try {
+    order = await submitPaperOptionOrder({ symbol: contract.ticker, limitPrice: entryLimit, clientOrderId, quantity: risk.quantity });
+  } catch (error) {
+    if (error instanceof AlpacaHttpError && error.status >= 400 && error.status < 500) {
+      await admin.from("paper_entry_reservations").delete().eq("client_order_id", clientOrderId);
+    }
+    throw error; // Ambiguous outcomes retain the pace reservation.
+  }
   // Journal BEFORE the alert: the worker adopts any unjournaled position it sees, and an
   // adopted 3+ day contract would be stored in RIDE mode (Codex review, 2026-11-28).
   const { error: journalError } = await admin.from("paper_trade_orders").insert({
@@ -395,7 +432,7 @@ async function evaluateAutoEntry(snapshot: CommandCenter | null, underlying: str
     body: `The engine fired a ${signal.setup.replaceAll("_", " ")} signal (confidence ${signal.confidence}) and entered on its own: BUY ${risk.quantity} × ${contract.ticker} at a $${entryLimit.toFixed(2)} limit — about $${risk.debit.toFixed(0)} at risk, sized to the account.${pairArm ? ` Next-expiry contract (${contract.expirationDate}) instead of the same-day ${sameDayPick.ticker.replace("O:", "")} — the history's better choice; the same-day one is bought beside it to keep measuring.` : ""} The worker guards the exit from here (stop, trail, time rules). Emergency stop in the dashboard halts future entries anytime.${outsideBudget ? ` EXPLORE entry — outside the old daily budget (${budgetReason}); taken because paper now trades every first signal per name and tags it.` : ""}`,
     metadata: { kind: "auto_entry", orderId: order.id, contractTicker: contract.ticker, limitPrice: entryLimit, quantity: risk.quantity, maxDebit: risk.debit, outsideBudget, budgetReason },
   }).catch(error => console.error("auto entry alert failed", error));
-  if (pairArm) await placeTestTwin({ owner: String(owner.id), signalId: signal.id, setup: signal.setup, underlying, primary: contract, twin: pairArm.contract, twinQuantity: sameDayQuantity, sessionsOut: pairArm.sessionsOut });
+  if (pairArm) await placeTestTwin({ generatedAt: signal.generatedAt, owner: String(owner.id), signalId: signal.id, setup: signal.setup, underlying, primary: contract, twin: pairArm.contract, twinQuantity: sameDayQuantity, sessionsOut: pairArm.sessionsOut });
   // CONVEX KICKER (user call, 2026-11-19): alongside the quality contract, one cheap
   // away-from-the-money contract under $200 — highest-delta eligible strike at ask
   // <= $2.00, same side and expiry. Its failure never voids the primary entry.
@@ -414,6 +451,8 @@ async function evaluateAutoEntry(snapshot: CommandCenter | null, underlying: str
       .sort((a, b) => Math.abs(b.delta ?? 0) - Math.abs(a.delta ?? 0))[0];
     if (lottery) {
       const lotteryLimit = Math.max(0.01, Number(lottery.midpoint.toFixed(2)));
+      const companionBlock = await autonomousEntryBlock(signal.generatedAt);
+      if (companionBlock) throw new Error(companionBlock);
       const lotteryOrder = await submitPaperOptionOrder({ symbol: lottery.ticker, limitPrice: lotteryLimit, clientOrderId: `velocity-auto-lot-${signal.id}`.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48), quantity: 1 });
       kickerTicker = lottery.ticker;
       // signal_id stays null: buy_to_open is unique per signal_id and the primary owns it
@@ -438,7 +477,7 @@ async function evaluateAutoEntry(snapshot: CommandCenter | null, underlying: str
   // at 8 s in total so a slow chain cannot eat the tick. One contract, no dollar cap,
   // outside the budget.
   if (underlying === "SPX" && signal.setup !== "scalp_reclaim") {
-    await runDeltaArm({ owner: String(owner.id), signalId: signal.id, setup: signal.setup, underlying, side: signal.action === "enter_call" ? "call" : "put",
+    await runDeltaArm({ generatedAt: signal.generatedAt, owner: String(owner.id), signalId: signal.id, setup: signal.setup, underlying, side: signal.action === "enter_call" ? "call" : "put",
       control: contract, buyingPower: Number(trading.account.options_buying_power), entryContext, deadline: options?.armDeadline ?? Date.now() + 20_000,
       unavailable: new Set([contract.ticker, sameDayPick.ticker, ...(kickerTicker ? [kickerTicker] : []), ...trading.positions.map(position => `O:${position.symbol}`), ...trading.orders.map(order => `O:${order.symbol}`)]),
     }).catch(error => { console.error("delta arm failed", error); return null; });
@@ -496,7 +535,7 @@ const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 // dteTest.arm "next-expiry" so the worker gives it the same same-day exits as the main
 // trade (stops, trails, flat by 15:10), and outsideBudget so it never takes the index
 // sleeve's slot or daily count.
-async function runDeltaArm(input: { owner: string; signalId: string; setup: string; underlying: string; side: "call" | "put"; control: ScanContract; buyingPower: number;
+async function runDeltaArm(input: { generatedAt: number; owner: string; signalId: string; setup: string; underlying: string; side: "call" | "put"; control: ScanContract; buyingPower: number;
   unavailable: ReadonlySet<string>; entryContext: { earnings: unknown; flow: unknown }; deadline: number }): Promise<string | null> {
   const short = (ticker: string) => ticker.replace("O:", "");
   // HARD STOP: every network step below is raced against a clock, so the arm returns by
@@ -510,6 +549,7 @@ async function runDeltaArm(input: { owner: string; signalId: string; setup: stri
   };
   const say = (alert: Parameters<typeof createAlert>[0]) => within(createAlert(alert), 1_500).catch(() => undefined);
   const skip = async (reason: string) => {
+    console.log("delta arm skipped", reason);
     // A skip is said out loud and kept (alerts, kind delta_arm_skipped), so an arm that
     // never trades cannot pass for a quiet day.
     await say({ userId: input.owner, signalId: input.signalId, eventKey: ("delta-arm-skip-" + input.signalId).slice(0, 120), severity: "info",
@@ -571,6 +611,9 @@ async function runDeltaArm(input: { owner: string; signalId: string; setup: stri
       metadata: { kind: "delta_arm_" + kind, contractTicker: arm.ticker, clientOrderId, sourceSignalId: input.signalId } });
     return arm.ticker;
   };
+  const companionBlock = await within(autonomousEntryBlock(input.generatedAt), 1_500)
+    .catch(() => "entry control unavailable (read timed out)");
+  if (companionBlock) return skip(companionBlock);
   let order: Awaited<ReturnType<typeof submitPaperOptionOrder>>;
   try {
     order = await within(submitPaperOptionOrder({ symbol: arm.ticker, limitPrice: limit, quantity: 1, clientOrderId }), 4_000);
@@ -650,7 +693,7 @@ async function runDeltaArm(input: { owner: string; signalId: string; setup: stri
   return arm.ticker;
 }
 
-async function placeTestTwin(input: { owner: string; signalId: string; setup: string; underlying: string; primary: ScanContract; twin: ScanContract; twinQuantity: number; sessionsOut: number }): Promise<void> {
+async function placeTestTwin(input: { generatedAt: number; owner: string; signalId: string; setup: string; underlying: string; primary: ScanContract; twin: ScanContract; twinQuantity: number; sessionsOut: number }): Promise<void> {
   const admin = createAdminClient();
   const { twin, primary } = input;
   const short = (ticker: string) => ticker.replace("O:", "");
@@ -660,6 +703,8 @@ async function placeTestTwin(input: { owner: string; signalId: string; setup: st
     const twinLimit = Math.max(0.01, Number(twin.midpoint.toFixed(2)));
     const twinQuantity = Math.max(1, Math.floor(input.twinQuantity));
     const budget = twinLimit * twinQuantity;
+    const companionBlock = await autonomousEntryBlock(input.generatedAt);
+    if (companionBlock) throw new Error(companionBlock);
     const twinOrder = await submitPaperOptionOrder({ symbol: twin.ticker, limitPrice: twinLimit, quantity: twinQuantity,
       clientOrderId: ("velocity-dte2-" + input.signalId).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48) });
     // signal_id stays null: one buy_to_open per signal_id is a unique index (the primary

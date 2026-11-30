@@ -27,10 +27,11 @@ export type GoalStatus = {
 export async function goalStatus(): Promise<GoalStatus> {
   const admin = createAdminClient();
   const today = etDate();
-  const [{ data: baselineRow }, { data: portfolioRow }] = await Promise.all([
+  const [{ data: baselineRow, error: baselineError }, { data: portfolioRow, error: portfolioError }] = await Promise.all([
     admin.from("rh_daily_baseline").select("equity,goal_notified,goal_override,goal_protect").eq("trade_date", today).maybeSingle(),
     admin.from("broker_portfolio_snapshots").select("payload,updated_at").eq("broker", "robinhood").maybeSingle(),
   ]);
+  if (baselineError || portfolioError) throw new Error("Goal-guard data unavailable");
   const baseline = baselineRow ? Number(baselineRow.equity) : null;
   const fresh = portfolioRow?.updated_at != null && Date.now() - Date.parse(String(portfolioRow.updated_at)) < 10 * 60_000;
   const equity = fresh ? Number((portfolioRow?.payload as { totalValue?: number } | null)?.totalValue ?? NaN) : null;
@@ -103,9 +104,13 @@ export async function goalGuardBlocks(input: { underlying: string; explicitOverr
   // blocking only happens after the user arms it with "goal protect" for the day.
   if (!status.hit || !status.protect || status.override || input.explicitOverride) return null;
   const admin = createAdminClient();
-  const load = async (symbol: string) => (await admin.from("options_monitor_snapshots").select("payload").eq("underlying", symbol).maybeSingle()).data?.payload as CommandCenter | null;
-  const own = await load(input.underlying).catch(() => null);
-  const spx = input.underlying === "SPX" ? own : await load("SPX").catch(() => null);
+  const load = async (symbol: string) => {
+    const { data, error } = await admin.from("options_monitor_snapshots").select("payload").eq("underlying", symbol).maybeSingle();
+    if (error) throw new Error("Goal-guard snapshot unavailable");
+    return data?.payload as CommandCenter | null;
+  };
+  const own = await load(input.underlying);
+  const spx = input.underlying === "SPX" ? own : await load("SPX");
   const tape = extraordinaryTape(own, spx);
   if (tape.extraordinary) return null;
   return `🏁 Goal day: +$${(status.pnl ?? 0).toFixed(0)} (${((status.pct ?? 0) * 100).toFixed(0)}%) is banked and the tape is ordinary — new entries are paused to protect it. An extraordinary move (SPX ±1.5%, name ±2%) unlocks automatically; "goal override" unlocks the day; adding "override" to a typed buy punches through once.`;

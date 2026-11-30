@@ -1,4 +1,5 @@
 import "server-only";
+import { autonomousEntryBlock } from "@/lib/entry-control/server";
 import { costGate, earningsTagCapped, flowSplit, spreadPctOf } from "./entry-context";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createAlert } from "@/lib/alerts/server";
@@ -96,6 +97,8 @@ export async function runConvexityEntry(snapshot: CommandCenter | null, underlyi
 async function evaluate(snapshot: CommandCenter | null, underlying: string): Promise<{ entered: string | null; skipped?: string }> {
   const fire = pickFire(snapshot);
   if (!fire) return { entered: null };
+  const entryBlock = await autonomousEntryBlock(fire.signal.generatedAt);
+  if (entryBlock) return { entered: null, skipped: entryBlock };
   const { signal, swarmOnly } = fire;
   if (Date.now() - signal.generatedAt > 120_000) return { entered: null, skipped: "stale signal" };
   if (underlying === "SPX") return { entered: null, skipped: "SPX convexity rides the PAIR kicker" };
@@ -104,7 +107,8 @@ async function evaluate(snapshot: CommandCenter | null, underlying: string): Pro
   if (!owner) return { entered: null };
   const settings = await loadRiskSettings(owner.id);
   if (!settings.autoEntriesEnabled || !settings.paperTradingEnabled) return { entered: null, skipped: "autonomy off" };
-  const { data: control } = await admin.from("position_manager_control").select("kill_switch,convexity_extra").eq("id", true).single();
+  const { data: control, error: controlError } = await admin.from("position_manager_control").select("kill_switch,convexity_extra").eq("id", true).single();
+  if (controlError || !control) return { entered: null, skipped: "entry control unavailable" };
   if (control?.kill_switch) return { entered: null, skipped: "kill switch" };
   // One convexity order per signal, ever.
   const { data: existing } = await admin.from("paper_trade_orders").select("id").eq("client_order_id", convClientId(signal.id)).limit(1).maybeSingle();
@@ -184,6 +188,9 @@ async function evaluate(snapshot: CommandCenter | null, underlying: string): Pro
   // carried none). Awaited BEFORE the order (3 s cap) so the journal follows the order with
   // no gap: a swarm the worker adopts unjournaled keeps the wrong exit mode (Codex 11/28).
   const entryContext = { earnings: await earningsTagCapped(underlying, signal.market.asOf), costGate: costGate(spreadPctOf(contract.bid, contract.ask)), flow: flowSplit(snapshot?.contracts ?? [], side) };
+  // 2026-11-30 owner call: pause/start applies even after a slow chain fetch.
+  const finalBlock = await autonomousEntryBlock(signal.generatedAt);
+  if (finalBlock) return { entered: null, skipped: finalBlock };
   const order = await submitPaperOptionOrder({ symbol: contract.ticker, limitPrice: limit, clientOrderId: convClientId(signal.id), quantity });
   // paper_trade_orders allows ONE buy_to_open per signal_id (unique index). Since explore
   // mode (2026-11-25) the equity sleeve usually takes the same signal a second earlier,

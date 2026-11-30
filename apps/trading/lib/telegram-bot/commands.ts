@@ -3,6 +3,8 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { loadRiskSettings } from "@/lib/settings/risk-settings";
 import { sendText, sendWithButtons, type InlineButton } from "./api";
 import { rhUserId } from "./execute";
+import { entryControlCommand } from "@/lib/entry-control/server";
+import { liveQuote, cardTiming, parseCardReply, matchesPosition, type ReplyContext } from "./policy";
 import type { CommandCenter } from "@/lib/options/types";
 
 // Deterministic text-command parser — deliberately NOT an LLM: a money command must
@@ -20,16 +22,31 @@ export const HELP_TEXT = [
   "Velocity bot commands:",
   "• buy [qty] [symbol] [strike][c/p] [@limit] [Ndte] [override] — e.g. \"buy 2 6900p\", \"buy 1 spy 700p 2dte\", \"buy 1 nvda 135p override\". Symbol defaults to SPX, qty to 1, expiry to the nearest (add \"1dte\"/\"5dte\" to pick). \"override\" authorizes going past the Robinhood debit cap.",
   "• sell all | sell half | sell 2 [strike][c/p] — sells from your open Robinhood positions.",
+  "• start 9:45 | pause | resume | status — controls engine cards and autonomous paper for today; manual buys/taps remain available.",
+  "• Reply to a buy card: 2 / 2 195c / 195p / next / 1 next — then tap Confirm.",
   "• positions — every open position with live P&L and sell/hold buttons.",
   "• news [symbol] — latest market headlines, e.g. \"news\" or \"news nvda\".",
   "• goal — today's P&L vs the +20% goal. Advisory by default: \"goal protect\" pauses entries after the goal banks; \"goal override\" unlocks.",
   "Every buy/sell shows a confirm card first; nothing executes without your tap.",
 ].join("\n");
 
-export async function handleCommand(text: string): Promise<void> {
+export async function handleCommand(text: string, replyMessageId?: number): Promise<void> {
   // Menu-button labels arrive as their visible text — strip the emoji so a tap on
   // "📊 Positions" parses as "positions".
   const trimmed = text.trim().replace(/^[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]\s*/u, "").trim();
+  if (replyMessageId != null && !/^\/?(?:buy|sell|positions|pos|help|start|pause|resume|status|goal|news)\b/i.test(trimmed)) {
+    const { data, error } = await createAdminClient().from("tg_tickets").select("payload").eq("tg_message_id", replyMessageId).eq("kind", "buy").order("created_at", { ascending: true }).limit(1).maybeSingle();
+    if (error || !data) return sendText("No buy card found for that reply. Use buy [qty] [symbol] [strike]c/p.");
+    // 2026-11-30 owner call: a multi-expiry family has ONE reply default.
+    // Every sibling stores it, so equal created_at timestamps cannot pick a
+    // random button's expiry/strike when the owner replies "2" to the message.
+    const context = (data.payload as { replyContext?: ReplyContext }).replyContext ?? data.payload as ReplyContext;
+    const reply = parseCardReply(trimmed, context);
+    if (!reply) return sendText('Reply with "2", "2 195c", "195p", "next", or "1 next"; then tap Confirm.');
+    return proposeCommandBuy({ ...reply, limit: null, override: false, dte: null });
+  }
+  const controlReply = await entryControlCommand(trimmed);
+  if (controlReply != null) return sendText(controlReply);
   if (/^\/?(positions|pos)$/i.test(trimmed)) return listPositions();
   if (/^\/?(help|start)$/i.test(trimmed)) { const { sendTextWithMenu } = await import("./api"); return sendTextWithMenu(HELP_TEXT); }
   if (/^\/?(goal\s+override|override\s+goal)$/i.test(trimmed)) {
@@ -68,16 +85,22 @@ export async function handleCommand(text: string): Promise<void> {
     return proposeCommandBuy({ quantity: Number(buy[1] ?? 1), symbol: (buy[2] ?? "SPX").toUpperCase(), strike: Number(buy[3]), side: /^c/i.test(buy[4]) ? "call" : "put", limit: buy[5] ? Number(buy[5]) : null, override: /\boverride\b/i.test(buy[6] ?? ""), dte: /(\d{1,2})\s*dte\b/i.exec(buy[6] ?? "") ? Number(/(\d{1,2})\s*dte\b/i.exec(buy[6] ?? "")![1]) : null });
   }
   const sell = SELL_RE.exec(trimmed);
-  if (sell) return proposeCommandSell({ amount: /^(all|half)$/i.test(sell[1]) ? sell[1].toLowerCase() as "all" | "half" : Number(sell[1]), strike: sell[3] ? Number(sell[3]) : null, side: sell[4] ? (/^c/i.test(sell[4]) ? "call" : "put") : null });
+  if (sell) return proposeCommandSell({ symbol: sell[2]?.toUpperCase() ?? null, amount: /^(all|half)$/i.test(sell[1]) ? sell[1].toLowerCase() as "all" | "half" : Number(sell[1]), strike: sell[3] ? Number(sell[3]) : null, side: sell[4] ? (/^c/i.test(sell[4]) ? "call" : "put") : null });
   return sendText(`Didn't understand that. ${HELP_TEXT}`);
 }
 
-async function proposeCommandBuy(input: { quantity: number; symbol: string; strike: number; side: "call" | "put"; limit: number | null; override: boolean; dte: number | null }): Promise<void> {
+async function proposeCommandBuy(input: { quantity: number; symbol: string; strike: number; side: "call" | "put"; limit: number | null; override: boolean; dte: number | null; next?: boolean; expirationDate?: string }): Promise<void> {
+  if (!Number.isInteger(input.quantity) || input.quantity < 1 || (input.limit != null && (!Number.isFinite(input.limit) || input.limit <= 0 || Math.abs(input.limit * 100 - Math.round(input.limit * 100)) > 1e-6))) return sendText("Quantity must be positive; @limit must be a positive price with at most two decimals.");
   const admin = createAdminClient();
   const { data: snap } = await admin.from("options_monitor_snapshots").select("payload").eq("underlying", input.symbol).maybeSingle();
-  const contracts = ((snap?.payload as CommandCenter | null)?.contracts ?? [])
-    .filter(contract => contract.side === input.side && Math.abs(contract.strike - input.strike) < 2.5
-      && contract.ask > 0 && contract.quoteUpdatedAt != null && Date.now() - contract.quoteUpdatedAt < 10 * 60_000)
+  const allContracts = (snap?.payload as CommandCenter | null)?.contracts ?? [];
+  const expiry = input.next && input.expirationDate
+    ? [...new Set(allContracts.filter(c => c.side === input.side && c.expirationDate > input.expirationDate!).map(c => c.expirationDate))].sort()[0]
+    : input.expirationDate;
+  if (input.next && !expiry) return sendText(`No next listed expiry for ${input.symbol} in the saved scan.`);
+  const contracts = allContracts
+    .filter(contract => contract.side === input.side && contract.strike === input.strike
+      && (!expiry || contract.expirationDate === expiry) && liveQuote(contract))
     // No dte asked → nearest expiry (0DTE first). "Ndte" asked → the closest listed
     // expiry to it (chains don't list every dte, so 5dte may resolve to 4 or 6 —
     // the confirm card names the real one before anything executes).
@@ -90,32 +113,38 @@ async function proposeCommandBuy(input: { quantity: number; symbol: string; stri
   if (!userId) return sendText("No account on file.");
   const settings = await loadRiskSettings(String(userId));
   const cap = input.symbol === "SPX" ? settings.rhMaxTradeDebitSpx : settings.rhMaxTradeDebit;
-  const estDebit = input.quantity * pick.ask * 100;
+  const estDebit = input.quantity * (input.limit ?? pick.ask) * 100;
   if (estDebit > cap && !input.override) return sendText(`That's ~$${estDebit.toFixed(0)}, above the $${cap} Robinhood cap. Add "override" to the command if you want it anyway: buy ${input.quantity} ${input.symbol === "SPX" ? "" : input.symbol.toLowerCase() + " "}${input.strike}${input.side === "call" ? "c" : "p"} override`);
   const { data: ticket, error } = await admin.from("tg_tickets").insert({
     user_id: String(userId), kind: "buy", source: "command",
-    payload: { underlying: input.symbol, side: input.side, ticker: pick.ticker, strike: pick.strike, expirationDate: pick.expirationDate, quantity: input.quantity, askAtProposal: pick.ask, override: input.override || estDebit > cap, cap },
+    payload: { underlying: input.symbol, side: input.side, ticker: pick.ticker, strike: pick.strike, expirationDate: pick.expirationDate, quantity: input.quantity, askAtProposal: pick.ask, limitPrice: input.limit, maxDebit: estDebit, override: input.override || estDebit > cap, cap },
   }).select("id").single();
   if (error || !ticket) return sendText(`Could not create the ticket (${error?.message}).`);
   const buttons: InlineButton[][] = [[
     { text: `✅ Confirm ~$${estDebit.toFixed(0)}`, callback_data: `cf:${ticket.id}` },
     { text: "❌ Cancel", callback_data: `cx:${ticket.id}` },
   ]];
-  await sendWithButtons(
+  const cardText =
     `Order check — BUY ${input.quantity}× ${pick.ticker.replace("O:", "")} (dte ${pick.dte})\n`
-    + `Ask $${pick.ask.toFixed(2)} · spread ${pick.spreadPct.toFixed(1)}% · ~$${estDebit.toFixed(0)} total${estDebit > cap ? ` — OVER the $${cap} cap (your override)` : ""}.\n`
-    + `Worker-guarded exit (30% stop, trail, 3:10 flat); expires ${pick.expirationDate}. "Take over" in /positions anytime for manual control. Confirm?`, buttons);
+    + `Ask $${pick.ask.toFixed(2)}${input.limit != null ? ` · LIMIT $${input.limit.toFixed(2)}` : ""} · spread ${pick.spreadPct.toFixed(1)}% · ~$${estDebit.toFixed(0)} total${estDebit > cap ? ` — OVER the $${cap} cap (your override)` : ""}.\n`
+    + `${cardTiming(pick.quoteUpdatedAt)}\nWorker-guarded exit (30% stop, trail, 3:10 flat); contract expiry ${pick.expirationDate}. "Take over" in /positions anytime for manual control. Confirm?`;
+  const messageId = await sendWithButtons(cardText, buttons).catch(() => null);
+  if (messageId) {
+    await admin.from("tg_tickets").update({ tg_message_id: messageId }).eq("id", ticket.id);
+    // Optional display metadata may fail before migration; the atomic tap guard
+    // still refuses execution until its migration is installed.
+    await admin.from("tg_tickets").update({ card_text: cardText, sent_at: new Date().toISOString() }).eq("id", ticket.id);
+  }
+  else await admin.from("tg_tickets").update({ status: "failed", result: { reason: "delivery failed" } }).eq("id", ticket.id).eq("status", "proposed");
 }
 
-async function proposeCommandSell(input: { amount: number | "all" | "half"; strike: number | null; side: "call" | "put" | null }): Promise<void> {
+async function proposeCommandSell(input: { amount: number | "all" | "half"; symbol: string | null; strike: number | null; side: "call" | "put" | null }): Promise<void> {
   const admin = createAdminClient();
   const { data: rows } = await admin.from("rh_position_monitors").select("occ_ticker,option_type,strike,quantity,entry_price,latest_bid,status")
     .in("status", ["monitoring", "manual_hold", "error"]);
-  let open = rows ?? [];
-  if (input.strike != null) open = open.filter(row => Math.abs(Number(row.strike) - input.strike!) < 2.5);
-  if (input.side != null) open = open.filter(row => String(row.option_type) === input.side);
+  const open = (rows ?? []).filter(row => matchesPosition(row, input));
   if (!open.length) return sendText("No matching open position. /positions shows what you hold.");
-  if (open.length > 1) return sendText(`That matches ${open.length} positions — name the strike (e.g. "sell ${String(input.amount)} ${Math.round(Number(open[0].strike))}${String(open[0].option_type)[0]}"), or use the buttons in /positions.`);
+  if (open.length > 1) return sendText(`That matches ${open.length} positions — name the strike (e.g. "sell ${String(input.amount)} ${Number(open[0].strike)}${String(open[0].option_type)[0]}"), or use the buttons in /positions.`);
   const position = open[0];
   const held = Math.floor(Number(position.quantity));
   const quantity = input.amount === "all" ? held : input.amount === "half" ? Math.max(1, Math.floor(held / 2)) : Math.min(held, input.amount);
