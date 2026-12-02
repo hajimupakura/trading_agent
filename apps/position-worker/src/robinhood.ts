@@ -6,6 +6,7 @@ import { createWorkerAlert } from "./store.js";
 import { getSnapshotQuote, MassiveQuoteStream } from "./massive.js";
 import { getLatestOptionQuote } from "./alpaca.js";
 import type { ManagedPosition, OptionQuote } from "./types.js";
+import { isReopenedHolding } from "./reopened.js";
 
 // Robinhood agentic-account exit management (v2: 24/7 discovery, session-gated exits).
 // The worker owns rules + timing; all
@@ -39,6 +40,17 @@ async function loadMonitor(occTicker: string) {
   const { data, error } = await db.from("rh_position_monitors").select("*").eq("occ_ticker", occTicker).maybeSingle();
   if (error) throw new Error(`rh monitor load ${occTicker}: ${error.message}`);
   return data;
+}
+
+// A re-buy of a contract held before finds the OLD holding's closed row (reopened.ts):
+// clear its close fields and peak, and treat the position as a first sighting.
+async function loadLiveMonitor(position: RhPosition, latestBuyAt: number | null) {
+  const monitor = await loadMonitor(position.occTicker);
+  if (!isReopenedHolding(monitor, latestBuyAt)) return monitor;
+  const { error } = await db.from("rh_position_monitors").update({ exit_reason: null, close_order_id: null, close_submitted_at: null, close_limit: null, last_error: null, peak_bid: position.entryPrice, updated_at: new Date().toISOString() })
+    .eq("occ_ticker", position.occTicker).eq("status", "closed");
+  if (error) throw new Error(`rh reopened monitor reset ${position.occTicker}: ${error.message}`);
+  return null;
 }
 
 async function saveMonitor(position: RhPosition, patch: Record<string, unknown>) {
@@ -104,8 +116,8 @@ export class RobinhoodExitManager {
           // Off-session (or exits disabled): keep the monitor row registered and visible
           // without evaluating exits — quotes are legitimately stale then. opened_at
           // mirrors manage(): existing row first, then the actual buy fill, then now.
-          const monitor = await loadMonitor(position.occTicker);
           const orderOpenedAt = openedAtFromOrders(position, orders);
+          const monitor = await loadLiveMonitor(position, orderOpenedAt);
           const openedAt = monitor?.opened_at ? Date.parse(monitor.opened_at) : orderOpenedAt ?? Date.now();
           await saveMonitor(position, { status: monitor?.status === "manual_hold" ? "manual_hold" : "monitoring", last_error: null, opened_at: new Date(openedAt).toISOString(), opened_at_exact: monitor?.opened_at_exact ?? orderOpenedAt != null });
         }
@@ -121,7 +133,8 @@ export class RobinhoodExitManager {
 
   private async manage(position: RhPosition, orders: RhOrder[], quotes: MassiveQuoteStream) {
     const now = Date.now();
-    const monitor = await loadMonitor(position.occTicker);
+    const orderOpenedAt = openedAtFromOrders(position, orders);
+    const monitor = await loadLiveMonitor(position, orderOpenedAt);
     // MANUAL HOLD (user call, 2026-09-08): a monitor row set to status 'manual_hold'
     // belongs to the human — the worker keeps the row registered (visible on the
     // dashboard, closed-swept when it leaves the broker) but NEVER evaluates exits
@@ -142,7 +155,6 @@ export class RobinhoodExitManager {
     // "Take over" in /positions flips any position to manual_hold for the deliberate
     // conviction ticket; the dip companion and 14:30 expiry page cover that lane.
     const exitMode = entryOrder?.strategy === "scalp" ? "scalp" as const : entryOrder?.strategy === "drive" ? "drive" as const : "burst" as const;
-    const orderOpenedAt = openedAtFromOrders(position, orders);
     const openedAt = monitor?.opened_at ? Date.parse(monitor.opened_at) : orderOpenedAt ?? now;
     const openedAtExact = monitor?.opened_at_exact ?? orderOpenedAt != null;
     // Quote ladder: Massive stream (fresh <=15s) -> Alpaca live option quote (equity

@@ -2,6 +2,7 @@ import { createClient } from "@supabase/supabase-js";
 import { config } from "./config.js";
 import { dteFromOcc } from "./exit-engine.js";
 import { resolveExitMode } from "./exit-mode.js";
+import { isReopenedHolding } from "./reopened.js";
 import type { AlpacaOrder, ManagedPosition, SignalMarket } from "./types.js";
 
 const db = createClient(config.supabaseUrl,config.SUPABASE_SECRET_KEY,{auth:{persistSession:false,autoRefreshToken:false}});
@@ -44,11 +45,19 @@ export async function getManagedPosition(alpacaSymbol:string,entryPrice:number,o
   // Adoption rows whose race has not been reconciled yet (see the one-time recovery below).
   const openAdoptions = (entries ?? []).filter(row => { const snap = row.risk_snapshot as { adopted?:boolean; modeReconciled?:boolean } | null; return snap?.adopted === true && snap?.modeReconciled !== true; });
   const wasAdopted = openAdoptions.length > 0;
-  const [{data:signal,error:signalError},{data:state,error:stateError}] = await Promise.all([
+  const [{data:signal,error:signalError},{data:storedState,error:stateError}] = await Promise.all([
     contextSignalId ? db.from("option_signals").select("action,setup,market_snapshot").eq("signal_id",contextSignalId).maybeSingle() : Promise.resolve({data:null,error:null} as {data:null,error:null}),
-    db.from("paper_position_monitors").select("peak_bid,opened_at,close_order_id,close_order_submitted_at,exit_mode,last_quote_at").eq("contract_ticker",ticker).maybeSingle(),
+    db.from("paper_position_monitors").select("status,peak_bid,opened_at,close_order_id,close_order_submitted_at,exit_mode,last_quote_at").eq("contract_ticker",ticker).maybeSingle(),
   ]);
   if (signalError) throw signalError; if (stateError) throw stateError;
+  // A re-buy of a contract held before finds the OLD holding's closed row (reopened.ts):
+  // clear its close fields and read the position as a first sighting.
+  let state = storedState;
+  if (isReopenedHolding(storedState, Date.parse(entry.created_at))) {
+    const { error:resetError } = await db.from("paper_position_monitors").update({ close_order_id:null, close_order_submitted_at:null, exit_reason:null, last_error:null, updated_at:new Date().toISOString() }).eq("contract_ticker",ticker).eq("status","closed");
+    if (resetError) throw new Error(`reopened monitor reset failed for ${ticker}: ${resetError.message}`);
+    state = null;
+  }
   // ONE-TIME recovery of a swarm that was adopted before its journal landed (stored as
   // "trend"): put convexity back on the monitor, then mark the adoption rows reconciled, so
   // a later deliberate switch to RIDE is never undone (Codex 11/28). Marking is retried on
