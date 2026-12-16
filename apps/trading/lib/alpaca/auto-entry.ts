@@ -333,8 +333,9 @@ async function evaluateAutoEntry(snapshot: CommandCenter | null, underlying: str
   // next listed expiry beat the 0DTE by +4.7 pts/trade in 2026 [+2.5, +7.1] and +7.1 in
   // 2024-25 at 1c/side, and stopped out half as often (23% vs 46%). Holm-significant,
   // and the only tested change that was. It is NOT proven profitable on its own
-  // (+1.3%/trade, range -1.6 to +4.6), so the 0DTE keeps running beside it as an
-  // outside-budget twin: the pair keeps measuring the difference on real paper fills.
+  // (+1.3%/trade, range -1.6 to +4.6), so the 0DTE ran beside it as an outside-budget
+  // twin to keep measuring the difference on real paper fills — stopped 2026-12-16
+  // (SAME_DAY_TWIN below).
   // Paper only; scalp entries and the real-money lanes are unchanged. For this choice
   // SPY/SPX DTE is counted in SESSIONS (lib/options/session-dte.ts), so Friday's Monday
   // expiry qualifies; the shared screen elsewhere still counts calendar days.
@@ -425,10 +426,15 @@ async function evaluateAutoEntry(snapshot: CommandCenter | null, underlying: str
   await createAlert({
     userId: owner.id, signalId: signal.id, eventKey: `paper-entry-${order.id}`, severity: "success",
     title: `AUTONOMOUS entry: bought ${risk.quantity} ${signal.action === "enter_call" ? "call" : "put"}${risk.quantity === 1 ? "" : "s"} on ${underlying}`,
-    body: `The engine fired a ${signal.setup.replaceAll("_", " ")} signal (confidence ${signal.confidence}) and entered on its own: BUY ${risk.quantity} × ${contract.ticker} at a $${entryLimit.toFixed(2)} limit — about $${risk.debit.toFixed(0)} at risk, sized to the account.${pairArm ? ` Next-expiry contract (${contract.expirationDate}) instead of the same-day ${sameDayPick.ticker.replace("O:", "")} — the history's better choice; the same-day one is bought beside it to keep measuring.` : ""} The worker guards the exit from here (stop, trail, time rules). Emergency stop in the dashboard halts future entries anytime.${outsideBudget ? ` EXPLORE entry — outside the old daily budget (${budgetReason}); taken because paper now trades every first signal per name and tags it.` : ""}`,
+    body: `The engine fired a ${signal.setup.replaceAll("_", " ")} signal (confidence ${signal.confidence}) and entered on its own: BUY ${risk.quantity} × ${contract.ticker} at a $${entryLimit.toFixed(2)} limit — about $${risk.debit.toFixed(0)} at risk, sized to the account.${pairArm ? ` Next-expiry contract (${contract.expirationDate}) instead of the same-day ${sameDayPick.ticker.replace("O:", "")} — the history's better choice.` : ""} The worker guards the exit from here (stop, trail, time rules). Emergency stop in the dashboard halts future entries anytime.${outsideBudget ? ` EXPLORE entry — outside the old daily budget (${budgetReason}); taken because paper now trades every first signal per name and tags it.` : ""}`,
     metadata: { kind: "auto_entry", orderId: order.id, contractTicker: contract.ticker, limitPrice: entryLimit, quantity: risk.quantity, maxDebit: risk.debit, outsideBudget, budgetReason },
   }).catch(error => console.error("auto entry alert failed", error));
-  if (pairArm) await placeTestTwin({ generatedAt: signal.generatedAt, owner: String(owner.id), signalId: signal.id, setup: signal.setup, underlying, primary: contract, twin: pairArm.contract, twinQuantity: sameDayQuantity, sessionsOut: pairArm.sessionsOut });
+  // SAME-DAY TWIN STOPPED (user call 2026-12-16): over 11 live sessions (11/30-12/15)
+  // the 0DTE twins lost -12.4% of debit (76 trades, -$4,284) vs -7.1% for the
+  // next-expiry primaries (71, -$1,897), matching the 34-month history. Primaries keep
+  // their dteTest tag; flip this to resume the pair test.
+  const SAME_DAY_TWIN = false;
+  if (pairArm && SAME_DAY_TWIN) await placeTestTwin({ generatedAt: signal.generatedAt, owner: String(owner.id), signalId: signal.id, setup: signal.setup, underlying, primary: contract, twin: pairArm.contract, twinQuantity: sameDayQuantity, sessionsOut: pairArm.sessionsOut });
   // CONVEX KICKER (user call, 2026-11-19): alongside the quality contract, one cheap
   // away-from-the-money contract under $200 — highest-delta eligible strike at ask
   // <= $2.00, same side and expiry. Its failure never voids the primary entry.

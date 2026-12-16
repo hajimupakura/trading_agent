@@ -157,22 +157,23 @@ describe("companion orders honor a new daily control block", () => {
     return [base, { ...base, ticker: base.ticker.replace("C", "P"), side: "put", delta: -.45 },
       { ...contract("SPX", 7350, "2026-11-25", 1), delta: .30 }];
   }
-  it.each([reason, "entry control unavailable", "waiting for owner start"])("skips the twin after primary submission: %s", async block => {
+  // The same-day twin was stopped 2026-12-16 (SAME_DAY_TWIN in auto-entry.ts).
+  it("buys the next-expiry contract only: no same-day twin", async () => {
     const s = snapshot("TSLA", true);
-    m.block.mockResolvedValueOnce(null).mockResolvedValueOnce(null).mockResolvedValue(block);
+    m.block.mockResolvedValue(null);
     expect((await runAutoEntry(s, "TSLA")).entered).toBe(s.contracts[1].ticker);
     expect(m.submit).toHaveBeenCalledOnce();
-    expect(createAlert).toHaveBeenCalledWith(expect.objectContaining({ metadata: expect.objectContaining({ kind: "dte_test_failed", error: block }) }));
-    expect(m.inserts).toHaveLength(1); expect(m.deletes).toEqual([]); expect(cancelPaperOrder).not.toHaveBeenCalled();
-    expect(m.block.mock.calls.every(call => call[0] === s.signal!.generatedAt)).toBe(true);
+    expect(m.submit.mock.calls[0][0].symbol).toBe(s.contracts[1].ticker);
+    expect(createAlert).not.toHaveBeenCalledWith(expect.objectContaining({ metadata: expect.objectContaining({ kind: "dte_test_twin" }) }));
+    expect(m.inserts).toHaveLength(1); expect(m.deletes).toEqual([]);
   });
-  it("rechecks after the twin and skips the SPX kicker without undoing the pair", async () => {
+  it("SPX swap: primary then kicker, no twin; a later block skips only the delta arm", async () => {
     const s = snapshot("SPX", true, true); m.chain.mockResolvedValue(chain());
     m.block.mockResolvedValueOnce(null).mockResolvedValueOnce(null).mockResolvedValueOnce(null).mockResolvedValue(reason);
-    expect((await runAutoEntry(s, "SPX")).entered).toBeTruthy();
-    expect(m.submit).toHaveBeenCalledTimes(2);
-    expect(m.submit.mock.calls.map(call => call[0].symbol)).toEqual([s.contracts[1].ticker, s.contracts[0].ticker]);
-    expect(m.inserts).toHaveLength(2); expect(m.deletes).toEqual([]);
+    expect((await runAutoEntry(s, "SPX")).entered).toBe(s.contracts[1].ticker);
+    expect(m.submit.mock.calls.map(call => call[0].symbol)).toEqual([s.contracts[1].ticker, s.contracts[2].ticker]);
+    expect(createAlert).toHaveBeenCalledWith(expect.objectContaining({ metadata: expect.objectContaining({ kind: "delta_arm_skipped", reason }) }));
+    expect(m.deletes).toEqual([]);
   });
   it("checks control after the delta chain read, immediately before its order", async () => {
     const s = snapshot(); m.chain.mockResolvedValue(chain());
