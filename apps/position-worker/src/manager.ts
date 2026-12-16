@@ -1,6 +1,6 @@
 import { config } from "./config.js";
 import { EXIT_RULES, dteFromOcc, evaluateExit, easternClock } from "./exit-engine.js";
-import { ENTRY_RULES, planEntryOrder } from "./entry-engine.js";
+import { ENTRY_RULES, capBinding, planEntryOrder } from "./entry-engine.js";
 import { adviseExit } from "./advisor.js";
 import { cancelOrder, getLatestOptionQuote, getMarketCalendar, getPositions, getSpyPrice, getTodayOrders, replaceCloseOrder, submitCloseOrder } from "./alpaca.js";
 import { getSnapshotQuote, getSpxPrice, MassiveQuoteStream } from "./massive.js";
@@ -93,10 +93,20 @@ export class PositionManager {
     // broker order with a reset created_at, which would otherwise restart the clock.
     const journal = await getEntryJournal(order.id);
     const ageMs = now - Date.parse(journal?.created_at ?? order.created_at);
-    const plan = planEntryOrder({ ageMs, ask:quote.ask, midpoint:(quote.bid + quote.ask) / 2, currentLimit:Number(order.limit_price) });
+    const cap = journal?.decision_ask != null && Number(journal.decision_ask) > 0 ? Number(journal.decision_ask) : null;
+    const plan = planEntryOrder({ ageMs, ask:quote.ask, midpoint:(quote.bid + quote.ask) / 2, currentLimit:Number(order.limit_price), maxPrice:cap });
     if (plan.action === "cancel") {
       await cancelOrder(order.id);
       await updateEntryJournal(order.id,{ status:"canceled" });
+      // Shadow ledger for the entry cap: every order the cap kept from filling, with the
+      // price it would have paid. Judged later against the contract's own tape.
+      if (journal && capBinding(quote.ask, cap)) {
+        const risk = journal.risk_snapshot ?? {};
+        const lane = risk.strategy === "convexity-swarm" ? "convexity" : (risk.dteTest as { role?: string } | undefined)?.role === "twin" ? "twin" : ["SPX","SPY"].includes(journal.underlying) ? "index" : risk.outsideBudget === true ? "explore" : "equity";
+        await createWorkerAlert({ userId:journal.user_id, signalId:journal.signal_id, eventKey:`entry-cap-skip-${order.id}`, severity:"info", title:`Entry not chased: ${order.symbol}`,
+          body:`The ask ran to $${quote.ask.toFixed(2)}, above the $${cap!.toFixed(2)} the entry decision saw. The order stayed at $${cap!.toFixed(2)} and was canceled unfilled. Logged to measure what the cap costs.`,
+          metadata:{ kind:"entry_cap_skip", orderId:order.id, contractTicker:ticker, cap, askAtCancel:quote.ask, bidAtCancel:quote.bid, lane, quantity:Number(order.qty) } });
+      }
       if (journal) await createWorkerAlert({ userId:journal.user_id, signalId:journal.signal_id, eventKey:`paper-entry-canceled-${order.id}`, severity:"warning", title:"Entry canceled — not filled", body:`BUY ${order.symbol} did not fill within ${Math.round(ENTRY_RULES.cancelMs/1000)}s and was canceled; the signal that justified it is stale. No position was opened.`, metadata:{ orderId:order.id, contractTicker:ticker } });
       console.log(JSON.stringify({ event:"paper_entry_canceled", symbol:order.symbol, orderId:order.id, ageMs }));
     } else if (plan.action === "reprice") {

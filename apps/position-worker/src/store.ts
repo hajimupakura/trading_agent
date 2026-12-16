@@ -154,8 +154,8 @@ export async function updateEntryJournal(alpacaOrderId:string,fields:{status?:st
   const { error } = await db.from("paper_trade_orders").update({ ...fields, updated_at:new Date().toISOString() }).eq("alpaca_order_id",alpacaOrderId);
   if (error) throw new Error(`db error: ${error.message}`);
 }
-export async function getEntryJournal(alpacaOrderId:string):Promise<{user_id:string;signal_id:string;created_at:string}|null> {
-  const { data, error } = await db.from("paper_trade_orders").select("user_id,signal_id,created_at").eq("alpaca_order_id",alpacaOrderId).eq("action","buy_to_open").maybeSingle();
+export async function getEntryJournal(alpacaOrderId:string):Promise<{user_id:string;signal_id:string;created_at:string;decision_ask:number|string|null;underlying:string;risk_snapshot:Record<string,unknown>|null}|null> {
+  const { data, error } = await db.from("paper_trade_orders").select("user_id,signal_id,created_at,decision_ask,underlying,risk_snapshot").eq("alpaca_order_id",alpacaOrderId).eq("action","buy_to_open").maybeSingle();
   if (error) throw new Error(`db error: ${error.message}`); return data;
 }
 export async function heartbeat(input:{healthy:boolean;positions:number;lastError:string|null}) {
