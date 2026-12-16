@@ -189,7 +189,11 @@ export async function journalManualFills(orders:AlpacaOrder[]):Promise<number> {
     // limit_price > 0 is a table CHECK; a fill with no price cannot be journaled honestly.
     if (!(fill > 0)) { console.error(JSON.stringify({ event:"manual_fill_no_price", orderId:order.id })); continue; }
     let entryPrice:number|null = null;
-    if (action === "sell_to_close") {
+    // The monitor holds the position's CURRENT average, which is only the sale's entry
+    // while the sale is fresh. A backfilled sale (SLV 12/11: 83 sold at $0.49 against a
+    // $0.37 sleeve buy, then 1 re-bought at $0.53) would read a later lot's price, so
+    // older sales carry none and trade reviews fall back to the latest buy before them.
+    if (action === "sell_to_close" && Date.now() - Date.parse(filledAt) < 2 * 3_600_000) {
       const { data:monitor } = await db.from("paper_position_monitors").select("entry_price").eq("contract_ticker",ticker).maybeSingle();
       entryPrice = monitor?.entry_price != null ? Number(monitor.entry_price) : null;
     }
