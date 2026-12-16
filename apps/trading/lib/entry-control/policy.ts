@@ -2,7 +2,9 @@
 // paper spreads two counted equity entries across a rolling twenty minutes.
 export const ENTRY_POLICY = {
   defaultStartMinute: 585, paperWindowMinutes: 20, paperMaxEntries: 2,
-  cardWindowMinutes: 10, cardCooldownMinutes: 20, cardLifetimeMinutes: 15,
+  // Non-SPX card pace 10 -> 30 min plus a 5-a-day cap (owner call 2026-12-16); both are
+  // enforced in SQL (tg_card_pace_open / tg_reserve_card, migration 20261216000000).
+  cardWindowMinutes: 30, cardDailyMax: 5, cardCooldownMinutes: 20, cardLifetimeMinutes: 15,
   candidateFreshMs: 120_000, quoteFreshMs: 10 * 60_000,
 } as const;
 export type EntryControl = { day: string; startMinute: number; paused: boolean; resumeAfter?: number };

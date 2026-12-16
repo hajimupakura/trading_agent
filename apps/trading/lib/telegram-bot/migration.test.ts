@@ -35,3 +35,25 @@ describe("Telegram entry-control migration", () => {
     expect(expire).toMatch(/status = 'executing' AND result \? 'claimToken' AND NOT \(result \? 'refId'\)\s+AND decided_at <= now\(\) - interval '5 minutes'/);
   });
 });
+
+const volumeCut = readFileSync(new URL("../../../../supabase/migrations/20261216000000_telegram_card_volume_cut.sql", import.meta.url), "utf8");
+describe("Telegram card volume cut (2026-12-16)", () => {
+  it("non-SPX cards: 30-minute pace and a 5-a-day cap in both the pre-check and the reservation", () => {
+    expect(volumeCut).not.toContain("'10 minutes'");
+    expect(volumeCut.match(/interval '30 minutes'/g)).toHaveLength(2);
+    const pace = volumeCut.slice(volumeCut.indexOf("tg_card_pace_open()"), volumeCut.indexOf("tg_reserve_card("));
+    expect(pace).toMatch(/\) < 5\s*\$\$/);
+    expect(volumeCut).toMatch(/IF sym <> 'SPX' AND NOT bypass AND \(SELECT count\(DISTINCT[\s\S]+?\) >= 5 THEN RETURN; END IF;/);
+    // The cap counts ET-day cards that were delivered or are mid-delivery, never failed ones.
+    expect(volumeCut.match(/AND \(tg_message_id IS NOT NULL OR status IN \('proposed','executing'\)\)/g)).toHaveLength(2);
+    expect(volumeCut.match(/date_trunc\('day', now\(\) AT TIME ZONE 'America\/New_York'\) AT TIME ZONE 'America\/New_York'/g)).toHaveLength(2);
+  });
+  it("replaces in place inside one transaction and keeps the SPX lane and dedupe rules", () => {
+    expect(volumeCut.match(/CREATE OR REPLACE FUNCTION/g)).toHaveLength(2);
+    expect(volumeCut).not.toMatch(/^CREATE FUNCTION/m);
+    expect(volumeCut.indexOf("BEGIN;")).toBeLessThan(volumeCut.indexOf("CREATE OR REPLACE FUNCTION"));
+    expect(volumeCut.trim().endsWith("COMMIT;")).toBe(true);
+    expect(volumeCut).toContain("pg_advisory_xact_lock(hashtextextended('tg-card-dispatch',0))");
+    expect(volumeCut).toContain("coalesce(decided_at,created_at) > now() - interval '20 minutes'");
+  });
+});
