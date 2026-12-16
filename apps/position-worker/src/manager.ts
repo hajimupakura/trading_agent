@@ -4,7 +4,7 @@ import { ENTRY_RULES, planEntryOrder } from "./entry-engine.js";
 import { adviseExit } from "./advisor.js";
 import { cancelOrder, getLatestOptionQuote, getMarketCalendar, getPositions, getSpyPrice, getTodayOrders, replaceCloseOrder, submitCloseOrder } from "./alpaca.js";
 import { getSnapshotQuote, getSpxPrice, MassiveQuoteStream } from "./massive.js";
-import { adoptBrokerPosition, createWorkerAlert, getControl, getEntryJournal, getManagedPosition, heartbeat, journalExit, markMissingPositions, repointExitJournal, saveMonitor, syncFills, updateEntryJournal } from "./store.js";
+import { adoptBrokerPosition, createWorkerAlert, getControl, getEntryJournal, getManagedPosition, heartbeat, journalExit, journalManualFills, markMissingPositions, repointExitJournal, saveMonitor, syncFills, updateEntryJournal } from "./store.js";
 import { RobinhoodExitManager } from "./robinhood.js";
 import type { AlpacaOrder, OptionQuote } from "./types.js";
 import { currentCalendar, refreshMarketCalendar } from "./market-calendar.js";
@@ -38,7 +38,8 @@ export class PositionManager {
     this.quotes.setSymbols([...optionPositions.map(position => `O:${position.symbol}`), ...entryOrders.map(order => `O:${order.symbol}`), ...this.rhSymbols]); this.managedCount = 0;
     await markMissingPositions(optionPositions.map(position => `O:${position.symbol}`),orders);
     // Fill capture: at most every 30 seconds, never fatal to the exit cycle.
-    if (Date.now() - this.lastFillSyncAt >= 30_000) { this.lastFillSyncAt = Date.now(); await syncFills(orders).catch(error => console.error(JSON.stringify({ event:"fill_sync_error", error:String(error) }))); }
+    if (Date.now() - this.lastFillSyncAt >= 30_000) { this.lastFillSyncAt = Date.now(); await syncFills(orders).catch(error => console.error(JSON.stringify({ event:"fill_sync_error", error:String(error) })));
+      await journalManualFills(orders).catch(error => console.error(JSON.stringify({ event:"manual_fill_journal_error", error:String(error) }))); }
     const inSession = marketSession(new Date());
     const cycleErrors:string[] = [];
     const enabled = config.exitsEnabled && control.auto_exits_enabled;

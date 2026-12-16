@@ -3,6 +3,7 @@ import { config } from "./config.js";
 import { dteFromOcc } from "./exit-engine.js";
 import { resolveExitMode } from "./exit-mode.js";
 import { isReopenedHolding } from "./reopened.js";
+import { chainIds, manualFillsToJournal } from "./manual-fills.js";
 import type { AlpacaOrder, ManagedPosition, SignalMarket } from "./types.js";
 
 const db = createClient(config.supabaseUrl,config.SUPABASE_SECRET_KEY,{auth:{persistSession:false,autoRefreshToken:false}});
@@ -160,6 +161,62 @@ export async function getEntryJournal(alpacaOrderId:string):Promise<{user_id:str
 export async function heartbeat(input:{healthy:boolean;positions:number;lastError:string|null}) {
   const { error } = await db.from("position_manager_status").upsert({ id:config.MANAGER_INSTANCE_ID,enabled:config.exitsEnabled,healthy:input.healthy,managed_positions:input.positions,last_error:input.lastError,last_heartbeat:new Date().toISOString(),updated_at:new Date().toISOString() });
   if (error) throw new Error(`db error: ${error.message}`);
+}
+// Journals option fills placed by hand in the Alpaca dashboard (rules in manual-fills.ts).
+// Rows carry the fill time as created_at, so backfilled orders sort where they happened.
+// Sells carry the position's broker-average entry in risk_snapshot.entryPrice; a hand
+// buy that the worker already adopted (synthetic "adopted-…" row) is linked to the real
+// order instead of journaled twice.
+export async function journalManualFills(orders:AlpacaOrder[]):Promise<number> {
+  const byId = new Map(orders.map(order => [order.id, order]));
+  const ids = [...new Set(orders.filter(order => order.status === "filled").flatMap(order => chainIds(order, byId)))];
+  if (!ids.length) return 0;
+  const journaled = new Set<string>();
+  for (let i = 0; i < ids.length; i += 100) {
+    const { data, error } = await db.from("paper_trade_orders").select("alpaca_order_id").in("alpaca_order_id", ids.slice(i, i + 100));
+    if (error) throw new Error(`manual fill read: ${error.message}`);
+    for (const row of data ?? []) journaled.add(String(row.alpaca_order_id));
+  }
+  const fills = manualFillsToJournal(orders, journaled);
+  if (!fills.length) return 0;
+  const { data:owner, error:ownerError } = await db.from("profiles").select("id").limit(1).maybeSingle();
+  if (ownerError) throw new Error(`manual fill owner: ${ownerError.message}`); if (!owner) return 0;
+  let written = 0;
+  for (const { order, action, source } of fills) {
+    const ticker = `O:${order.symbol}`; const root = order.symbol.replace(/\d{6}[CP]\d{8}$/,"");
+    const qty = Number(order.filled_qty); const fill = Number(order.filled_avg_price ?? order.limit_price ?? 0);
+    const filledAt = order.filled_at ?? order.updated_at ?? order.created_at;
+    // limit_price > 0 is a table CHECK; a fill with no price cannot be journaled honestly.
+    if (!(fill > 0)) { console.error(JSON.stringify({ event:"manual_fill_no_price", orderId:order.id })); continue; }
+    let entryPrice:number|null = null;
+    if (action === "sell_to_close") {
+      const { data:monitor } = await db.from("paper_position_monitors").select("entry_price").eq("contract_ticker",ticker).maybeSingle();
+      entryPrice = monitor?.entry_price != null ? Number(monitor.entry_price) : null;
+    }
+    const fields = { alpaca_order_id:order.id, client_order_id:order.client_order_id, quantity:qty, limit_price:fill, status:"filled",
+      fill_price:fill, filled_at:filledAt, filled_qty:qty, broker_response:order, updated_at:new Date().toISOString() };
+    if (action === "buy_to_open") {
+      const { data:adopted, error:adoptedError } = await db.from("paper_trade_orders").select("id,risk_snapshot").eq("contract_ticker",ticker).eq("action","buy_to_open").like("alpaca_order_id","adopted-%")
+        .gte("created_at",new Date(Date.parse(filledAt) - 60_000).toISOString()).lte("created_at",new Date(Date.parse(filledAt) + 86_400_000).toISOString()).order("created_at",{ascending:true}).limit(1).maybeSingle();
+      if (adoptedError) throw new Error(`manual fill adoption read: ${adoptedError.message}`);
+      if (adopted) {
+        const { error } = await db.from("paper_trade_orders").update({ ...fields, risk_snapshot:{ ...(adopted.risk_snapshot as Record<string, unknown>), manual:true, source } }).eq("id",adopted.id);
+        // One bad row must not block every later fill on each 30-second pass: log and move on.
+        if (error && error.code !== "23505") { console.error(JSON.stringify({ event:"manual_fill_link_error", orderId:order.id, error:error.message })); continue; }
+        written++; continue;
+      }
+    }
+    const { error } = await db.from("paper_trade_orders").upsert({ ...fields, user_id:owner.id, signal_id:null, action, underlying:root === "SPXW" ? "SPX" : root, contract_ticker:ticker,
+      order_type:"limit", max_debit:action === "buy_to_open" ? fill * qty * 100 : null, created_at:filledAt,
+      risk_snapshot:{ manual:true, source, orderType:order.type, ...(action === "sell_to_close" ? { exitReason:"manual", entryPrice } : {}) } }, { onConflict:"alpaca_order_id", ignoreDuplicates:true });
+    if (error) { console.error(JSON.stringify({ event:"manual_fill_write_error", orderId:order.id, error:error.message })); continue; }
+    written++;
+    if (Date.now() - Date.parse(filledAt) < 2 * 3_600_000) await createWorkerAlert({ userId:owner.id, eventKey:`manual-fill-${order.id}`, severity:"info",
+      title:`Recorded a hand-placed Alpaca ${action === "buy_to_open" ? "buy" : "sale"}: ${qty} × ${order.symbol}`,
+      body:`${action === "buy_to_open" ? "BUY" : "SELL"} ${qty} ${order.symbol} filled at $${fill.toFixed(2)}${entryPrice != null ? ` (position average entry $${entryPrice.toFixed(2)})` : ""}. It was placed outside Velocity, so it is now in the journal for reviews and P&L.`,
+      metadata:{ kind:"manual_fill", orderId:order.id, contractTicker:ticker, action, quantity:qty, fillPrice:fill, entryPrice } });
+  }
+  return written;
 }
 export async function createWorkerAlert(input:{userId:string;signalId?:string|null;eventKey:string;severity:"info"|"success"|"warning"|"critical";title:string;body:string;metadata?:Record<string,unknown>}) {
   const {error}=await db.from("alerts").insert({user_id:input.userId,signal_id:input.signalId??null,channel:"in_app",event_key:input.eventKey,severity:input.severity,title:input.title,body:input.body,metadata:input.metadata??{}});

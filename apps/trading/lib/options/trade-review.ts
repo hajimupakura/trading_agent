@@ -23,6 +23,11 @@ async function ownerId(): Promise<string | null> {
   return data?.id ?? null;
 }
 
+function manualEntry(snapshot: unknown): number | null {
+  const snap = snapshot as { manual?: boolean; entryPrice?: number | null } | null;
+  return snap?.manual === true && Number(snap.entryPrice) > 0 ? Number(snap.entryPrice) : null;
+}
+
 // Stage 1: create review rows (+ tape fetch requests) for unreviewed closed trades.
 async function stageNewReviews(): Promise<number> {
   const admin = createAdminClient();
@@ -49,7 +54,11 @@ async function stageNewReviews(): Promise<number> {
     // only after the exit session has closed (see analyzeReadyReviews).
     await admin.from("trade_reviews").insert({
       sell_order_id: sell.id, contract_ticker: sell.contract_ticker, underlying: sell.underlying,
-      quantity: sell.quantity, entry_price: buy?.limit_price ?? null, exit_price: sell.limit_price,
+      // A hand-placed Alpaca sale (journaled by the worker since 2026-12-16) can close
+      // lots bought at different prices — NVDA 12/04 sold 104 = 13 at $2.26 + 91 at
+      // ~$5.97 — so it carries the position's broker-average entry; the latest buy's
+      // price would misstate it.
+      quantity: sell.quantity, entry_price: manualEntry(sell.risk_snapshot) ?? buy?.limit_price ?? null, exit_price: sell.limit_price,
       entry_at: entryAt, exit_at: sell.created_at,
       exit_reason: (sell.risk_snapshot as { exitReason?: string } | null)?.exitReason ?? null,
     });
