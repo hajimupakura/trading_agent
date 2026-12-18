@@ -1,7 +1,7 @@
 import "server-only";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getHorizonChains, getMarketState, getOptionChain } from "./provider";
-import { recordSpxSample } from "./spx-bars";
+import { recordSpxSample, repairSpxSamples } from "./spx-bars";
 import { scanUnusualFlow } from "./flow-scan";
 import { generateSignal } from "./signal";
 import { generateScalpSignal } from "./scalp";
@@ -19,6 +19,8 @@ export async function refreshCommandCenter(underlying: Underlying,settings:RiskS
   if (underlying === "SPX") {
     [chainResult] = await Promise.allSettled([getOptionChain(underlying,settings)]);
     if (chainResult.status === "fulfilled") await recordSpxSample(chainResult.value).catch(error => console.error("SPX sample failed", error));
+    // Fill any hole in the sampled series (refresh outage, cold start) before the market state reads it.
+    await repairSpxSamples().catch(error => console.error("SPX series repair failed", error));
     [marketResult] = await Promise.allSettled([getMarketState(underlying)]);
   } else {
     [marketResult, chainResult] = await Promise.allSettled([getMarketState(underlying), getOptionChain(underlying,settings)]);

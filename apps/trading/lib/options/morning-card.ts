@@ -3,7 +3,7 @@ import { STOCK_FEED } from "@/lib/alpaca/data-plan";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createAlert } from "@/lib/alerts/server";
 import { todaysEconomicEvent } from "./economic-calendar";
-import type { CommandCenter } from "./types";
+import { spxPriorSessionLevels } from "./spx-bars";
 
 // SPX MORNING CARD (2026-11-19, user call: "I just want to be trading SPX only —
 // what can I be following daily?"). One alert at ~9:25 ET with the measured
@@ -72,24 +72,14 @@ export async function runSpxMorningCard(): Promise<{ sent: boolean }> {
   const gapPct = spy.premarketLast != null ? ((spy.premarketLast - spy.priorClose) / spy.priorClose) * 100 : null;
   const fromYearHigh = spy.premarketLast != null ? ((spy.premarketLast - spy.yearHigh) / spy.yearHigh) * 100 : null;
 
-  // SPX levels: snapshot first, else rebuilt from yesterday's chain-sampled index bars.
-  const { data: spxRow } = await admin.from("options_monitor_snapshots").select("payload").eq("underlying", "SPX").maybeSingle();
-  const spxPayload = spxRow?.payload as CommandCenter | null;
-  let spxPrior: { high: number; low: number; close: number } | null = spxPayload?.market?.priorDay ?? null;
-  let spxFromSamples = false;
-  if (!spxPrior) {
-    const { data: sampleBars } = await admin.from("index_bar_samples").select("bar_time,price")
-      .eq("symbol", "SPX").gte("bar_time", new Date(Date.now() - 7 * 86_400_000).toISOString())
-      .order("bar_time", { ascending: true }).limit(3000);
-    const etDateOf = (iso: string) => new Intl.DateTimeFormat("en-CA", { timeZone: ET }).format(new Date(iso));
-    const priorDates = [...new Set((sampleBars ?? []).map(bar => etDateOf(bar.bar_time)))].filter(date => date < today).sort();
-    const lastDate = priorDates[priorDates.length - 1];
-    const dayBars = (sampleBars ?? []).filter(bar => etDateOf(bar.bar_time) === lastDate).map(bar => Number(bar.price));
-    if (dayBars.length >= 30) {
-      spxPrior = { high: Math.max(...dayBars), low: Math.min(...dayBars), close: dayBars[dayBars.length - 1] };
-      spxFromSamples = true;
-    }
-  }
+  // SPX levels from yesterday's sampled session, read newest-first (2026-12-18). The old
+  // read took 7 days oldest-first and hit the API's 1,000-row cap, so "yesterday" was a
+  // truncated session days old (12/18 card showed 12/15's partial range). The snapshot's
+  // priorDay is not used: before the open it is the DAY-BEFORE-yesterday's levels.
+  const prior = await spxPriorSessionLevels(today).catch(() => null);
+  const spxPrior: { high: number; low: number; close: number } | null = prior;
+  const spxFromSamples = prior != null;
+  if (prior && !prior.complete) console.warn(`Morning Card: SPX session ${prior.date} is incomplete in the sampled series`);
   const spxDark = !spxPrior;
 
   const econ = todaysEconomicEvent();

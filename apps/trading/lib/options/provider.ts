@@ -2,7 +2,7 @@ import "server-only";
 import { STOCK_FEED } from "@/lib/alpaca/data-plan";
 import { calculateTechnicals } from "./indicators";
 import { rankContracts } from "./ranker";
-import { getSampledSpxBars } from "./spx-bars";
+import { getSampledSpxBars, spxPriorSessionLevels } from "./spx-bars";
 import { nearestExpiryAfter } from "./session-dte";
 import type { Bar, Contract, LongHorizon, MarketState, Side, Underlying } from "./types";
 import { LONG_HORIZONS } from "./types";
@@ -293,18 +293,14 @@ let spxPriorDayCache:{date:string;value:MarketState["priorDay"]}|null=null;
 async function getSpxPriorDay(today:string):Promise<MarketState["priorDay"]> {
   if(spxPriorDayCache?.date===today&&spxPriorDayCache.value)return spxPriorDayCache.value;
   try{
-      const etOf=(iso:string)=>new Intl.DateTimeFormat("en-CA",{timeZone:"America/New_York"}).format(new Date(iso));
-      const { createAdminClient } = await import("@/lib/supabase/admin");
-      const { data } = await createAdminClient().from("index_bar_samples")
-        .select("bar_time,price").eq("symbol","SPX")
-        .lt("bar_time",`${today}T00:00:00-05:00`)
-        .order("bar_time",{ascending:false}).limit(500);
-      const rows=(data??[]).map(row=>({day:etOf(String(row.bar_time)),price:Number(row.price)}));
-      const lastDay=rows[0]?.day;
-      const session=rows.filter(row=>row.day===lastDay&&Number.isFinite(row.price)&&row.price>0);
-      if(!lastDay||session.length<30)return null; // thin sample = no trustworthy levels
-      const value={high:Math.max(...session.map(row=>row.price)),low:Math.min(...session.map(row=>row.price)),close:session[0].price};
-      spxPriorDayCache={date:today,value};
+      const levels=await spxPriorSessionLevels(today);
+      if(!levels)return null; // thin sample = no trustworthy levels
+      const value={high:levels.high,low:levels.low,close:levels.close};
+      // Cache only a COMPLETE session (2026-12-18): 12/17 cached 12/16's truncated
+      // morning for the whole day; an incomplete one is re-read each call so the
+      // gap repair (spx-bars.repairSpxSamples) takes effect within minutes.
+      if(levels.complete)spxPriorDayCache={date:today,value};
+      else console.warn(`SPX prior day ${levels.date} is incomplete — levels provisional until the series is repaired`);
       return value;
   }catch{return null;}
 }
