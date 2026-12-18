@@ -144,17 +144,17 @@ async function spyMinutes(date: string): Promise<SpyMinute[]> {
   return out;
 }
 
-async function previousSpySession(today: string): Promise<string | null> {
+async function previousSpySessions(today: string, count: number): Promise<string[]> {
   const { STOCK_FEED } = await import("@/lib/alpaca/data-plan");
   const key = process.env.ALPACA_API_KEY_ID; const secret = process.env.ALPACA_API_SECRET_KEY;
-  if (!key || !secret) return null;
+  if (!key || !secret) return [];
   const url = new URL("https://data.alpaca.markets/v2/stocks/SPY/bars");
   url.searchParams.set("timeframe", "1Day"); url.searchParams.set("start", new Date(Date.parse(`${today}T12:00:00Z`) - 10 * 86_400_000).toISOString().slice(0, 10));
   url.searchParams.set("feed", STOCK_FEED); url.searchParams.set("limit", "20");
   const response = await fetch(url, { headers: { "APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret }, cache: "no-store", signal: AbortSignal.timeout(12_000) });
-  if (!response.ok) return null;
+  if (!response.ok) return [];
   const days = ((await response.json() as { bars?: Array<{ t: string }> }).bars ?? []).map(bar => etDate(new Date(bar.t))).filter(day => day < today);
-  return days.length ? days[days.length - 1]! : null;
+  return days.slice(-count).reverse(); // newest first
 }
 
 async function backfillSession(date: string, untilMinute: number, fallbackRatio: number | null): Promise<{ inserted: number; ratio: number | null }> {
@@ -181,16 +181,19 @@ export async function repairSpxSamples(now = new Date()): Promise<{ today: numbe
   lastRepair.at = Date.now();
   const today = etDate(now);
   const todayResult = await backfillSession(today, minute, null);
+  // Once a day per process: the last 5 sessions, not just yesterday (2026-12-18). An
+  // outage can span days — 12/16's afternoon was still a hole after 12/17 was repaired.
   let prior = 0;
   if (lastRepair.priorDoneFor !== today) {
-    const priorDate = await previousSpySession(today);
-    if (priorDate) {
-      const result = await backfillSession(priorDate, 960, todayResult.ratio);
-      prior = result.inserted;
-      const levels = await spxPriorSessionLevels(today);
-      if (levels?.date === priorDate && levels.complete) lastRepair.priorDoneFor = today;
+    const sessions = await previousSpySessions(today, 5);
+    let failed = false;
+    for (const date of sessions) {
+      const result = await backfillSession(date, 960, todayResult.ratio).catch(error => { failed = true; console.error(`SPX repair of ${date} failed`, error); return { inserted: 0, ratio: null }; });
+      prior += result.inserted;
     }
+    const levels = await spxPriorSessionLevels(today);
+    if (!failed && sessions.length && levels?.date === sessions[0] && levels.complete) lastRepair.priorDoneFor = today;
   }
-  if (todayResult.inserted || prior) console.warn(`SPX series repaired from SPY x ratio: ${todayResult.inserted} minute(s) today, ${prior} in the prior session`);
+  if (todayResult.inserted || prior) console.warn(`SPX series repaired from SPY x ratio: ${todayResult.inserted} minute(s) today, ${prior} across the last 5 sessions`);
   return { today: todayResult.inserted, prior };
 }
