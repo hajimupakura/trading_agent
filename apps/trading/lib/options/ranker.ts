@@ -1,6 +1,6 @@
 import type { Contract } from "./types";
 import type { RiskSettings } from "@/lib/settings/config";
-import { DEFAULT_RISK_SETTINGS } from "@/lib/settings/config";
+import { DEFAULT_RISK_SETTINGS, optionAskCeiling } from "@/lib/settings/config";
 
 type RawContract = Omit<Contract, "liquidityScore" | "eligible" | "rejectionReasons">;
 const clamp = (value: number, maximum = 100) => Math.min(maximum, Math.max(0, value));
@@ -37,7 +37,7 @@ export function rankContracts(contracts: RawContract[], settings:RiskSettings=DE
     // SPX trades ~10x SPY's price scale, so a flat SPY-sized ask ceiling ($8) banned
     // every contract within 100+ points of the money and left only lottery strikes
     // rankable (seen live 2026-11-19: "best" pick was 160 pts OTM). Scale it 10x.
-    const askCeiling = contract.underlying === "SPX" ? settings.maxOptionAsk * 10 : settings.maxOptionAsk;
+    const askCeiling = optionAskCeiling(contract.underlying, settings.maxOptionAsk);
     if (!monitorOnly && ["SPY","SPX"].includes(contract.underlying) && contract.ask > askCeiling) rejectionReasons.push(`Ask exceeds $${askCeiling.toFixed(2)}${contract.underlying === "SPX" ? " (10x SPY ceiling for SPX scale)" : ""}`);
     if (!monitorOnly && (contract.quoteUpdatedAt == null || Date.now() - contract.quoteUpdatedAt > 30_000)) rejectionReasons.push("Quote is older than 30 seconds");
     if (!monitorOnly && contract.delta != null && (Math.abs(contract.delta) < .25 || Math.abs(contract.delta) > .70)) rejectionReasons.push("Absolute delta outside 0.25–0.70");

@@ -3,7 +3,7 @@ import { MarketCalendar } from "@/lib/market/calendar";
 import type { Contract, Signal } from "@/lib/options/types";
 import type { AlpacaAccount, AlpacaOrder, AlpacaPosition } from "./paper";
 import type { RiskSettings } from "@/lib/settings/config";
-import { DEFAULT_RISK_SETTINGS } from "@/lib/settings/config";
+import { DEFAULT_RISK_SETTINGS, optionAskCeiling } from "@/lib/settings/config";
 import { activeEconomicGuard } from "@/lib/options/economic-calendar";
 
 export const PAPER_RULES = {
@@ -51,7 +51,7 @@ function easternMinutes(now: Date) {
   return { minutes:Number(value.hour) * 60 + Number(value.minute), weekday:value.weekday, dateKey:new Intl.DateTimeFormat("en-CA", { timeZone:"America/New_York" }).format(now) };
 }
 
-export function validatePaperEntry(input: { signal:Signal; contract:Contract; account:AlpacaAccount; positions:AlpacaPosition[]; orders:AlpacaOrder[]; tradesToday:number; settings?:RiskSettings; quantity?:number; now?:Date; calendar?:MarketCalendar; sessionDte?:boolean }) {
+export function validatePaperEntry(input: { signal:Signal; contract:Contract; account:AlpacaAccount; positions:AlpacaPosition[]; orders:AlpacaOrder[]; tradesToday:number; settings?:RiskSettings; quantity?:number; now?:Date; calendar?:MarketCalendar; sessionDte?:boolean; excludedDayPnl?:number }) {
   const errors:string[] = [];
   const { signal, contract, account, positions, orders, tradesToday } = input;
   const settings=input.settings??DEFAULT_RISK_SETTINGS;
@@ -70,11 +70,13 @@ export function validatePaperEntry(input: { signal:Signal; contract:Contract; ac
   const eligible = input.sessionDte ? eligibleBySessions(contract, settings.allowedDte) : contract.eligible;
   const dteOk = input.sessionDte ? indexDteAllowed(settings.allowedDte, contract) : settings.allowedDte.includes(contract.dte as 0|1|2);
   if (!eligible || (!dteOk && !singleNameDteOk)) errors.push("Contract DTE is disabled or ineligible");
-  if (contract.ask <= 0 || contract.ask > settings.maxOptionAsk) errors.push(`Contract ask exceeds the $${settings.maxOptionAsk.toFixed(2)} limit`);
+  const askCeiling = optionAskCeiling(contract.underlying, settings.maxOptionAsk);
+  if (contract.ask <= 0 || contract.ask > askCeiling) errors.push(`Contract ask exceeds the $${askCeiling.toFixed(2)} limit`);
   if(debit>settings.maxTradeDebit)errors.push(`Total debit (${quantity} contract${quantity===1?"":"s"}) exceeds the $${settings.maxTradeDebit.toFixed(0)} per-trade limit`);
   if (!Number.isFinite(equity) || debit > equity * (settings.maxEquityDebitPct / 100)) errors.push(`Total debit exceeds ${settings.maxEquityDebitPct}% of account equity`);
   if (!Number.isFinite(optionsBuyingPower) || debit > optionsBuyingPower) errors.push("Insufficient options buying power");
-  if (Number.isFinite(lastEquity) && equity - lastEquity <= -settings.maxDailyLoss) errors.push(`Daily loss limit of $${settings.maxDailyLoss.toFixed(0)} has been reached`);
+  // excludedDayPnl: today's convexity-swarm P&L, which sits outside the limit (swarm-day-pnl.ts).
+  if (Number.isFinite(lastEquity) && equity - lastEquity - (Number.isFinite(input.excludedDayPnl) ? input.excludedDayPnl! : 0) <= -settings.maxDailyLoss) errors.push(`Daily loss limit of $${settings.maxDailyLoss.toFixed(0)} has been reached`);
   if (tradesToday >= settings.maxTradesPerDay) errors.push(`Maximum ${settings.maxTradesPerDay} entries per day reached`);
   if (positions.length >= settings.maxOpenPositions) errors.push(`Maximum ${settings.maxOpenPositions} open option positions reached`);
   if (orders.some(order => ["new","accepted","pending_new","partially_filled"].includes(order.status))) errors.push("An Alpaca order is already open");

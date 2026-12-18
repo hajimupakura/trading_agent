@@ -14,6 +14,7 @@ import { costGate, earningsTagCapped, flowSplit, spreadPctOf } from "./entry-con
 import { DELTA_ARM, latestOutsideBudgetTickers, pickDeltaArm, SPXW_TICKER, type DeltaArmPick } from "./delta-arm";
 import { alpacaChainRows } from "@/lib/options/provider";
 import { recordShadowSkip } from "@/lib/options/shadow-ledger";
+import { loadSwarmDayPnl } from "./swarm-day-pnl";
 import type { entryGateDecision } from "@/lib/ml/entry-gate";
 import type { CommandCenter } from "@/lib/options/types";
 
@@ -297,8 +298,9 @@ async function evaluateAutoEntry(snapshot: CommandCenter | null, underlying: str
   const gateOrders = exploreAll ? mainOrders.filter(order => order.symbol.startsWith(underlying) && /\d/.test(order.symbol.charAt(underlying.length))) : mainOrders;
   const calendar = await getMarketCalendar();
   // One risk check for any candidate contract (the next-expiry swap below re-runs it).
+  const swarmDay = await loadSwarmDayPnl(admin, trading.positions);
   const checkRisk = (candidate: ScanContract, size: number, sessionDte = false) => {
-    let result = validatePaperEntry({ signal, contract: candidate, calendar, ...trading, orders: gateOrders, positions: sleevePositions, tradesToday: sleeveTradesToday, settings: sleeveSettings, quantity: size, sessionDte });
+    let result = validatePaperEntry({ signal, contract: candidate, calendar, ...trading, orders: gateOrders, positions: sleevePositions, tradesToday: sleeveTradesToday, settings: sleeveSettings, quantity: size, sessionDte, excludedDayPnl: swarmDay.pnl });
     let budgetError: string | null = null;
     if (!result.allowed && exploreAll) {
       // Count budgets inside the risk gate (entries/day, concurrent positions, daily-loss

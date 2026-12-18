@@ -32,7 +32,7 @@ export interface AlpacaAccount {
   id: string; status: string; currency: string; equity: string; last_equity: string;
   cash: string; buying_power: string; options_buying_power: string; options_approved_level: number;
 }
-export interface AlpacaPosition { symbol:string; asset_class:string; qty:string; market_value:string; cost_basis:string; unrealized_pl:string; unrealized_plpc:string }
+export interface AlpacaPosition { symbol:string; asset_class:string; qty:string; market_value:string; cost_basis:string; unrealized_pl:string; unrealized_plpc:string; unrealized_intraday_pl?:string|null }
 export interface AlpacaOrder { id:string; client_order_id:string; symbol:string; status:string; side:string; qty:string; type:string; limit_price:string | null; filled_qty:string; filled_avg_price?:string|null; filled_at?:string|null; created_at:string }
 
 export const optionSymbolForAlpaca = (ticker: string) => ticker.startsWith("O:") ? ticker.slice(2) : ticker;

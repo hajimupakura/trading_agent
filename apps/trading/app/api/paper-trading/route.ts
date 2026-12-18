@@ -11,6 +11,7 @@ import {loadRiskSettings} from "@/lib/settings/risk-settings";
 import {createAlert} from "@/lib/alerts/server";
 import { activeEconomicGuard } from "@/lib/options/economic-calendar";
 import { costGate, earningsTagCapped, spreadPctOf } from "@/lib/alpaca/entry-context";
+import { loadSwarmDayPnl } from "@/lib/alpaca/swarm-day-pnl";
 
 export const dynamic = "force-dynamic";
 const requestSchema = z.object({
@@ -70,7 +71,8 @@ export async function POST(request:Request) {
     const cooldown = entryCooldownActive({ action:signal.action, recentExits:(recentExits ?? []).map(row => ({ contractTicker:String(row.contract_ticker), exitReason:(row.risk_snapshot as {exitReason?:string}|null)?.exitReason ?? null, at:String(row.updated_at) })) });
     if (cooldown) return Response.json({ error:`Cooldown active: a ${signal.action === "enter_call" ? "call" : "put"} was stopped out (${cooldown.exitReason.replaceAll("_"," ")}) less than ${PAPER_RULES.cooldownMinutes} minutes ago. Entries in this direction resume at ${cooldown.until.toLocaleTimeString("en-US",{hour:"numeric",minute:"2-digit",timeZone:"America/New_York"})} ET.` }, { status:422 });
     const quantity = computePositionSize({ ask:contract.ask, equity:Number(trading.account.equity), optionsBuyingPower:Number(trading.account.options_buying_power), settings });
-    const risk = validatePaperEntry({ signal, contract, ...trading, tradesToday,settings,quantity });
+    const swarmDay = await loadSwarmDayPnl(createAdminClient(), trading.positions);
+    const risk = validatePaperEntry({ signal, contract, ...trading, tradesToday,settings,quantity, excludedDayPnl:swarmDay.pnl });
     if (!risk.allowed) return Response.json({ error:"Order blocked by risk controls", reasons:risk.errors }, { status:422 });
     const clientOrderId = `velocity-${signal.id}`.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
     // Submit at the midpoint, not the ask — the position worker escalates the limit toward

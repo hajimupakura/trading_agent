@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { computePositionSize, entryCooldownActive, invalidAtEntry, validatePaperEntry } from "./risk";
-import { DEFAULT_RISK_SETTINGS } from "@/lib/settings/config";
+import { DEFAULT_RISK_SETTINGS, type RiskSettings } from "@/lib/settings/config";
 import type { Contract, Signal } from "@/lib/options/types";
 
 const contract = { ticker:"O:SPY260806C00770000", underlying:"SPY", expirationDate:"2026-08-06", dte:0, side:"call", strike:770, exerciseStyle:"american", bid:7.7, ask:8, midpoint:7.85, spreadPct:3.8, quoteUpdatedAt:Date.now(), volume:5000, openInterest:2000, volumeToOpenInterest:2.5, impliedVolatility:.2, delta:.5, gamma:.1, theta:-.3, underlyingPrice:770, liquidityScore:90, eligible:true, rejectionReasons:[] } satisfies Contract;
@@ -9,6 +9,22 @@ const account = { id:"paper", status:"ACTIVE", currency:"USD", equity:"100000", 
 const inWindow = new Date("2026-08-06T14:00:00.000Z");
 
 describe("paper-entry risk gate", () => {
+  it("takes swarm day P&L out of the daily loss check", () => {
+    const down = { ...account, equity:"99000" };
+    expect(validatePaperEntry({ signal, contract, account:down, positions:[], orders:[], tradesToday:0, now:inWindow }).errors).toContain("Daily loss limit of $500 has been reached");
+    expect(validatePaperEntry({ signal, contract, account:down, positions:[], orders:[], tradesToday:0, now:inWindow, excludedDayPnl:-900 }).errors.some(e => e.startsWith("Daily loss"))).toBe(false);
+    expect(validatePaperEntry({ signal, contract, account:{ ...account, equity:"100200" }, positions:[], orders:[], tradesToday:0, now:inWindow, excludedDayPnl:900 }).errors).toContain("Daily loss limit of $500 has been reached");
+  });
+  it("scales the ask ceiling 10x for SPX, matching the ranker (an $8 flat cap blocked every SPX fire)", () => {
+    const spx = { ...contract, ticker:"O:SPXW260806C07700000", underlying:"SPX", strike:7700, ask:16, bid:15.6, midpoint:15.8 } as Contract;
+    const settings = { ...DEFAULT_RISK_SETTINGS, allowedUnderlyings:["SPY","SPX"] as RiskSettings["allowedUnderlyings"], maxTradeDebit:1800, maxEquityDebitPct:5 };
+    const ok = validatePaperEntry({ signal:{ ...signal, contract:spx }, contract:spx, account, positions:[], orders:[], tradesToday:0, now:inWindow, settings });
+    expect(ok.errors.filter(e => e.includes("ask exceeds"))).toEqual([]);
+    const tooRich = { ...spx, ask:81 } as Contract;
+    expect(validatePaperEntry({ signal:{ ...signal, contract:tooRich }, contract:tooRich, account, positions:[], orders:[], tradesToday:0, now:inWindow, settings }).errors).toContain("Contract ask exceeds the $80.00 limit");
+    const spy = { ...contract, ask:9 } as Contract;
+    expect(validatePaperEntry({ signal:{ ...signal, contract:spy }, contract:spy, account, positions:[], orders:[], tradesToday:0, now:inWindow, settings }).errors).toContain("Contract ask exceeds the $8.00 limit");
+  });
   it("allows one $800 contract in a flat $100k paper account", () => {
     expect(validatePaperEntry({ signal, contract, account, positions:[], orders:[], tradesToday:0, now:inWindow }).allowed).toBe(true);
   });
